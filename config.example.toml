@@ -1,0 +1,19 @@
+subscription_url = ""
+# Set subscription_user_agent if your provider requires a specific client.
+xray_exe = '%PROGRAMFILES%\FlyFrogLLC\Happ\core\xray.exe'
+runtime_dir = 'runtime'
+proxy_port = 41987
+control_port = 41988
+pool_base_port = 42001
+max_nodes = 60
+max_latency_ms = 500
+probe_timeout_secs = 4
+cooldown_secs = 25
+# Personal per-IP cooldown after OpenCode Zen/Free limit errors.
+# zen_cooldown_mode: "utc_midnight" (until next 00:00 UTC) or "fixed" (seconds).
+zen_cooldown_mode = "utc_midnight"
+zen_cooldown_default_secs = 21600
+log_path = '%USERPROFILE%\.local\share\opencode\log\opencode.log'
+opencode_exe = '%LOCALAPPDATA%\Programs\ai.opencode.desktop\opencode-desktop.exe'
+opencode_cli_exe = '%LOCALAPPDATA%\Programs\ai.opencode.desktop\opencode-cli.exe'
+auto_hook_service = true

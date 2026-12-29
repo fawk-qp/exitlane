@@ -1,0 +1,12 @@
+.opencode/
+.claude/
+config.toml
+runtime/
+target/
+*.log
+*.exe
+exitlane-win64.zip
+*.lnk
+__pycache__/
+*.pyc
+.env

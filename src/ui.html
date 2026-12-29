@@ -1,0 +1,775 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self'">
+<meta name="theme-color" content="#16181d">
+<link rel="icon" type="image/png" sizes="256x256" href="/icon.png?v=8">
+<title>ExitLane</title>
+<style>
+:root {
+  color-scheme:dark;
+  --window:#16181d; --panel:#1f2229; --control:#262b36; --row-hover:#232731; --row-active:#262b36;
+  --line:rgba(255,255,255,0.045); --edge:rgba(255,255,255,0.10);
+  --text:#e2e5ec; --sub:#8b93a4; --muted:#626a7b; --accent:#4f82e6;
+  --good:#4ade80; --warn:#eab308; --bad:#e56b6f;
+  background:var(--window); color:var(--text);
+  font:13px/1.4 "Segoe UI Variable","Segoe UI",system-ui,-apple-system,sans-serif;
+}
+* { box-sizing:border-box; scrollbar-width:thin; scrollbar-color:rgba(255,255,255,0.10) transparent }
+::-webkit-scrollbar { width:6px; height:6px }
+::-webkit-scrollbar-track { background:transparent }
+::-webkit-scrollbar-thumb { background:rgba(255,255,255,0.10); border-radius:999px }
+::-webkit-scrollbar-thumb:hover { background:rgba(255,255,255,0.20) }
+body,button,input,kbd,time { font-variant-numeric:tabular-nums }
+body,h1,h2 { margin:0 }
+body {
+  height:100dvh; min-height:612px; max-width:1200px; margin:auto; padding:16px;
+  display:grid; grid-template-columns:minmax(0,1fr);
+  grid-template-rows:auto auto auto minmax(0,1fr) auto; gap:12px;
+}
+header,.line,button,.search { display:flex; align-items:center; gap:8px }
+header { min-height:32px; gap:12px }
+h1 { font-size:16px; font-weight:650; letter-spacing:-.4px }
+h2 { font-size:14px; font-weight:600 }
+.sub,#up { color:var(--sub); font-size:12px }
+.mono,kbd,#events { font-family:"Cascadia Mono","Consolas",ui-monospace,monospace }
+svg { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.75;
+  stroke-linecap:round; stroke-linejoin:round; flex:none }
+#state { margin-left:auto; font-size:12px; font-weight:500 }
+#state::before { content:""; width:8px; height:8px; border-radius:50%; background:var(--muted) }
+[data-state=Active] #state::before { background:var(--good) }
+[data-state=Rotating] #state::before { background:var(--warn); animation:blink 1s ease-in-out infinite }
+@keyframes blink { 50% { opacity:.5 } }
+.hook { border:1px solid var(--line); border-radius:4px; padding:0 8px; height:24px; gap:4px }
+.hook svg { width:14px }
+.panel { background:var(--panel); border:1px solid var(--line); border-radius:12px; min-width:0; min-height:0 }
+#hero { padding:16px; display:grid; grid-template-columns:minmax(0,1fr) auto; gap:12px }
+.flag { display:inline-flex; align-items:center; justify-content:center; flex:none;
+  width:22px; height:17px; border:none; padding:0; background:transparent;
+  clip-path:inset(1px round 3px);
+  font-family:"Cascadia Mono","Consolas",ui-monospace,monospace; font-size:8px; line-height:1;
+  font-weight:600; letter-spacing:.02em; color:#c8c8d2 }
+.flag img { display:block; width:100%; height:100%; object-fit:cover; transform:scale(1.1) }
+.flag.iso { width:20px; height:15px; background:#262b36; color:#c8c8d2; border-radius:3px; clip-path:none }
+.identity .flag { width:26px; height:20px; font-size:9px; clip-path:inset(1px round 4px) }
+.identity .flag.iso { width:24px; height:18px; border-radius:4px; clip-path:none }
+.row .flag:not(.iso) { filter:brightness(0.84) contrast(0.96); transition:filter 150ms ease }
+.row:hover .flag:not(.iso),.row[aria-pressed=true] .flag:not(.iso),
+.identity .flag:not(.iso) { filter:brightness(0.92) }
+.identity h2 { font-size:22px; font-weight:600; line-height:28px; letter-spacing:-.5px }
+#country,.metrics b,.node-name { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.endpoint { margin-top:4px; line-height:20px }
+#port { color:var(--sub) }
+.mark-btn { width:20px; height:20px; padding:0; border-radius:4px; color:var(--sub); flex:none }
+.mark-btn svg { width:13px; height:13px }
+.mark-btn:hover:enabled { color:var(--warn); background:rgba(234,179,8,.10) }
+.mark-btn:disabled { opacity:.4 }
+.latency { text-align:right }
+#ping { font-size:24px; line-height:28px; font-weight:600; letter-spacing:-.5px }
+#quality { margin-top:4px; line-height:20px }
+.cd-note { margin-top:2px; line-height:18px; font-size:12px; color:var(--warn) }
+.cd-note[hidden] { display:none }
+.fast { color:var(--good) }
+.medium { color:var(--warn) }
+.slow,#events .ERROR,#toast.error { color:var(--bad) }
+.metrics { grid-column:1/-1; display:grid; grid-template-columns:1fr 1fr 1.1fr 1.6fr;
+  border-top:1px solid var(--line); padding-top:12px; gap:8px }
+.metrics div { min-width:0 }
+.metrics b { display:block; font-size:16px; font-weight:600; color:var(--text); line-height:20px; margin-top:4px }
+#host { font-size:13px; font-weight:500 }
+button { font-family:inherit; font-weight:500; font-size:13px; color:inherit; padding:0;
+  border:1px solid transparent; background:transparent; border-radius:8px;
+  justify-content:center; cursor:pointer; transition:background-color .12s,border-color .12s,color .12s }
+button:hover:enabled { background:var(--control) }
+button:active:enabled { background:var(--edge) }
+button:disabled { cursor:default }
+:focus-visible { outline:2px solid var(--accent); outline-offset:-2px }
+nav { display:grid; grid-template-columns:1.2fr 1fr 1fr; gap:8px }
+nav button { height:36px; font-weight:500; background:var(--control); border-color:var(--line); gap:8px }
+nav svg { width:14px; height:14px }
+nav button:hover:enabled { border-color:var(--edge) }
+nav button:disabled:not([aria-busy=true]) { opacity:.5 }
+#hop { background:#e2e5ec; color:#16181d }
+#hop:hover:enabled { background:#f3f4f7 }
+#hop:active:enabled { background:#cfd3dc }
+#hop:focus-visible { outline-offset:2px }
+kbd { background:rgba(22,24,29,.09); border:1px solid rgba(22,24,29,.14); color:#3a3f4b;
+  font-size:11px; border-radius:4px; padding:1px 5px; line-height:14px }
+#shutdown:hover:enabled,#shutdown.confirm { color:var(--bad); border-color:var(--bad) }
+#shutdown.confirm svg,button[aria-busy=true] :is(svg,kbd) { display:none }
+button[aria-busy=true]::before { content:""; width:12px; height:12px; border:2px solid;
+  border-right-color:transparent; border-radius:50%; animation:spin .7s linear infinite }
+@keyframes spin { to { transform:rotate(360deg) } }
+.pool { display:grid; grid-template-rows:auto auto minmax(0,1fr); gap:8px; padding:12px 0 8px }
+.heading { position:relative; padding:0 12px; justify-content:space-between }
+#count { margin-left:8px; font-size:12px; font-weight:400; color:var(--sub) }
+.cd-all { height:22px; padding:0 8px; font-size:12px; font-weight:400; flex:none;
+  color:var(--warn); background:rgba(234,179,8,.08); border:1px solid rgba(234,179,8,.28); border-radius:999px }
+.cd-all:hover:enabled { background:rgba(234,179,8,.16); border-color:rgba(234,179,8,.45) }
+.cd-all[hidden] { display:none }
+.cd-pop { position:absolute; z-index:10; top:28px; left:12px; width:min(360px, calc(100% - 24px)); padding:10px;
+  display:flex; flex-direction:column; gap:8px; background:var(--panel); border:1px solid var(--edge);
+  border-radius:8px; box-shadow:0 8px 24px rgba(0,0,0,.35) }
+.cd-pop[hidden] { display:none }
+.cd-pop-title { font-size:12px; color:var(--sub) }
+.cd-pop-list { display:flex; flex-direction:column; gap:6px; max-height:180px; overflow:auto;
+  font-size:12px; line-height:18px }
+.cd-pop-item { display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 8px; min-width:0 }
+.cd-pop-item .mono { color:var(--text); white-space:nowrap }
+.cd-pop-item .sub { color:var(--sub) }
+.cd-pop-empty { color:var(--sub) }
+.cd-pop-clear { height:28px; font-size:12px; color:var(--warn); border-color:rgba(234,179,8,.28);
+  background:rgba(234,179,8,.08) }
+.cd-pop-clear:hover:enabled { background:rgba(234,179,8,.16); border-color:rgba(234,179,8,.45) }
+.sort { margin-left:auto; margin-right:4px; white-space:nowrap; flex:none }
+.search { padding:0 8px; height:32px; width:44%; max-width:256px; border-radius:8px;
+  background:var(--control); color:var(--sub); border:1px solid var(--line) }
+.search:hover { background:var(--control); border-color:var(--edge) }
+.search:focus-within { border-color:var(--accent) }
+#search { font-family:inherit; font-size:12px; min-width:0; width:100%; color:var(--text);
+  outline:none; background:none; border:none; padding:0 }
+#search::placeholder { color:var(--sub) }
+#filters { display:flex; gap:4px; padding:0 12px; overflow-x:auto }
+#filters button { flex:none; height:28px; padding:0 8px; font-size:12px; border-radius:4px; color:var(--sub) }
+#filters:has(:nth-child(11)) button:not(:first-child) { width:28px; padding:0 }
+#filters button:hover { color:var(--text) }
+#filters [aria-pressed=true] { border-color:var(--accent); color:var(--text); background:var(--control) }
+#nodes,#events { overflow:auto; min-height:0; overscroll-behavior:contain; border-top:1px solid rgba(255,255,255,0.035) }
+#nodes { overflow-anchor:none; scrollbar-gutter:stable; padding-bottom:12px;
+  mask-image:linear-gradient(to bottom,#000 calc(100% - 14px),transparent) }
+.row,.node-row { width:100%; min-width:0; display:grid; grid-template-columns:minmax(0,1fr) 14ch 7ch max-content;
+  align-items:center; column-gap:10px;
+  height:36px; line-height:20px; text-align:left; font-family:inherit; font-size:13px; font-weight:400; color:inherit;
+  background:transparent; border:none; border-left:2px solid transparent; border-radius:0;
+  padding:0 14px 0 12px; cursor:pointer; user-select:none; transition:background-color .12s,opacity .15s }
+.node-country { display:flex; align-items:center; gap:9px; min-width:0; height:100% }
+.node-country .node-name { flex:1 1 auto; line-height:20px }
+.row:hover { background:var(--row-hover) }
+.row .mono { font-size:12px; line-height:20px; white-space:nowrap }
+.row > span:last-child { white-space:nowrap; text-align:right; flex-shrink:0 }
+.row[aria-pressed=true] { background:var(--row-active); border-left-color:var(--accent); cursor:default }
+.row[aria-pressed=true]:hover { background:var(--row-active) }
+.row.on-cd { opacity:.58 }
+.row-tail { display:flex; align-items:center; justify-content:flex-end; gap:6px; min-width:0; height:100%; white-space:nowrap }
+.row-tail .ping { flex:none; line-height:20px; white-space:nowrap }
+.cd-badge { display:inline-flex; align-items:center; flex:none; padding:0 6px; height:18px; line-height:1; border-radius:999px; white-space:nowrap;
+  font-size:11px; font-weight:500; color:var(--warn); background:rgba(234,179,8,.09);
+  border:1px solid rgba(234,179,8,.24) }
+.cd-badge[hidden],.cd-clear[hidden] { display:none }
+.cd-clear { flex:none; width:18px; height:18px; padding:0; border-radius:4px; font-size:14px; line-height:1;
+  color:var(--sub); opacity:0; pointer-events:none; transition:opacity .12s,background-color .12s,color .12s }
+.row:hover .cd-clear,.row:focus-within .cd-clear,.cd-clear:focus-visible { opacity:1; pointer-events:auto }
+.cd-clear:hover:enabled { background:var(--edge); color:var(--text) }
+.journal { overflow:hidden }
+.journal .heading { height:40px }
+.journal button { padding:4px; margin:0 -4px; border-radius:4px }
+#clear { font-weight:400 }
+#clear svg { width:14px }
+#toggle[aria-expanded=false] svg { transform:rotate(-90deg) }
+.journal:has(#events[hidden]) #clear { display:none }
+#events { height:109px; background:var(--panel); padding:4px 12px;
+  font-size:12px; line-height:20px; overflow-wrap:anywhere }
+#events div { display:grid; grid-template-columns:64px 60px minmax(0,1fr); gap:8px }
+#events time,#events b { color:var(--sub); font-weight:400 }
+#events .START,#events .HOOK { color:var(--good) }
+#events .ROTATE,#events .SELECT,#events .LIMIT,#events .WARN { color:var(--warn) }
+#events .CONNECT { color:var(--text) }
+#events:empty::before,#nodes:empty::before { display:block; padding:12px; color:var(--sub); content:"Событий пока нет" }
+#nodes:empty::before { content:"Нет доступных нод" }
+#nodes.filtered:empty::before { content:"Ничего не найдено. Измените запрос или страну." }
+#toast { pointer-events:none; position:fixed; left:50%; bottom:24px; transform:translateX(-50%);
+  background:var(--control); border:1px solid var(--edge); border-radius:8px;
+  padding:8px 16px; width:max-content; max-width:92vw; transition:opacity .15s }
+#toast:empty { opacity:0 }
+@media(min-height:820px) { #events { height:149px } }
+@media(min-width:960px) {
+  body { grid-template-columns:minmax(440px,1fr) minmax(0,1.15fr); grid-template-rows:auto auto auto minmax(0,1fr);
+    gap:16px; padding:24px }
+  header { grid-column:1/-1 }
+  .pool { grid-area:2/2/5/3 }
+  .journal { display:grid; grid-template-rows:auto minmax(0,1fr) }
+  #events { height:auto }
+  body:has(#events[hidden]) { grid-template-rows:auto auto auto minmax(0,1fr) auto }
+  body:has(#events[hidden]) :is(.pool,.journal,#hero,nav) { grid-area:auto / 1 / auto / -1 }
+}
+@media(max-width:540px) {
+  .pool .heading:has(#cooldown-all:not([hidden])) .sort { display:none }
+}
+@media(max-width:480px),(min-width:960px) and (max-width:1024px) {
+  header { gap:8px; flex-wrap:wrap }
+  nav button { font-size:12px; gap:4px }
+  .metrics { font-size:11px; gap:4px }
+  .sort { display:none }
+}
+@media(max-width:480px) {
+  body { padding:8px; gap:8px }
+  .hook svg { display:none }
+  .row { grid-template-columns:minmax(0,1fr) 11ch 6ch max-content; column-gap:6px; padding:0 12px 0 8px }
+  #hero { padding:12px }
+  .identity h2 { font-size:18px }
+  #ping { font-size:20px }
+  .search { width:50% }
+}
+@media(max-width:420px) {
+  nav { grid-template-columns:1fr 1fr }
+  #hop { grid-column:1/-1 }
+  body { min-height:660px }
+  .metrics { grid-template-columns:1fr 1fr 1.2fr 1.6fr }
+  .row { grid-template-columns:minmax(0,1fr) 6ch max-content }
+  .row .address { display:none }
+}
+@media(max-width:360px) {
+  .metrics { grid-template-columns:1fr 1fr }
+  .row { grid-template-columns:minmax(0,1fr) 5ch max-content; column-gap:4px }
+  body { min-height:728px }
+}
+@media(prefers-reduced-motion:reduce) { *,*::before { animation:none!important; transition:none!important } }
+</style>
+</head>
+<body data-state="Offline">
+<header>
+  <div class="line"><img src="/icon.svg?v=8" alt="" width="32" height="32"><h1>ExitLane</h1></div>
+  <span id="state" class="line" role="status">Offline</span>
+  <span class="line hook sub"><svg viewBox="0 0 24 24"><path d="M10 14a5 5 0 0 0 7 0l4-4a5 5 0 0 0-7-7l-2 2M14 10a5 5 0 0 0-7 0l-4 4a5 5 0 0 0 7 7l2-2"/></svg><span id="hook">—</span></span>
+  <span id="up" class="mono" title="Время работы">—</span>
+</header>
+<section class="panel" id="hero" aria-label="Активная нода" title="Правый клик — отметить лимит на текущем сервере и сменить IP">
+  <div class="identity">
+    <h2 class="line"><span class="flag" id="flag">—</span><span id="country">—</span></h2>
+    <div class="line mono endpoint"><span id="ip">—</span><span id="port">—</span><button id="mark-limit" class="mark-btn" type="button" title="Отметить лимит на текущем сервере и сменить IP" aria-label="Отметить лимит на текущем сервере и сменить IP" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8v5m0 3h.01M10.3 3.9 2.4 17.5A1.8 1.8 0 0 0 4 20h16a1.8 1.8 0 0 0 1.6-2.5L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg></button></div>
+  </div>
+  <div class="latency"><div id="ping">—</div><div class="sub" id="quality">Нет связи</div><div class="cd-note" id="hero-cd" hidden></div></div>
+  <div class="metrics sub">
+    <div>Запросы<b id="requests">—</b></div>
+    <div>Ротации<b id="rotations">—</b></div>
+    <div>Живых нод<b id="alive">—</b></div>
+    <div>Последний хост<b id="host">—</b></div>
+  </div>
+</section>
+<nav aria-label="Действия">
+  <button id="hop" aria-keyshortcuts="H" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h17m-4-4 4 4-4 4m5 6H4m4-4-4 4 4 4"/></svg>Сменить IP <kbd>H</kbd></button>
+  <button id="reprobe" title="Reprobe" disabled><svg viewBox="0 0 24 24"><path d="M21 4v6h-6M3 20v-6h6M4 8a9 9 0 0 1 17 2M3 14a9 9 0 0 0 17 2"/></svg>Обновить пул</button>
+  <button id="shutdown" disabled><svg viewBox="0 0 24 24"><path d="M12 2v10M6 5a9 9 0 1 0 12 0"/></svg><span>Остановить</span></button>
+</nav>
+<section class="panel pool">
+  <div class="line heading">
+    <h2>Живые ноды<span id="count"></span></h2>
+    <button id="cooldown-all" class="cd-all" type="button" hidden aria-haspopup="dialog" aria-expanded="false" aria-controls="cooldown-pop"></button>
+    <div id="cooldown-pop" class="cd-pop" role="dialog" aria-label="Серверы в лимите" hidden>
+      <div class="cd-pop-title" id="cooldown-pop-title"></div>
+      <div class="cd-pop-list" id="cooldown-pop-list"></div>
+      <button id="cooldown-clear-all" class="cd-pop-clear" type="button">Сбросить все лимиты</button>
+    </div>
+    <span class="sub sort">↑ По пингу</span>
+    <label class="search">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+      <input id="search" type="search" placeholder="Страна или порт" aria-label="Поиск по стране или порту" autocomplete="off" spellcheck="false">
+    </label>
+  </div>
+  <div id="filters" role="group" aria-label="Страны"></div>
+  <div id="nodes"></div>
+</section>
+<section class="panel journal">
+  <div class="line heading">
+    <button id="toggle" aria-expanded="true" aria-controls="events"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>Журнал событий</button>
+    <button id="clear" class="sub"><svg viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></svg>Очистить вид</button>
+  </div>
+  <div id="events" tabindex="0" aria-label="События"></div>
+</section>
+<div role="status" id="toast"></div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const countries = {
+  FI:'Finland', EE:'Estonia', DE:'Germany', NL:'Netherlands', GB:'United Kingdom',
+  UK:'United Kingdom', US:'United States', CA:'Canada', FR:'France', PL:'Poland',
+  SE:'Sweden', NO:'Norway', DK:'Denmark', IS:'Iceland', LV:'Latvia', LT:'Lithuania',
+  CH:'Switzerland', AT:'Austria', CZ:'Czechia', SK:'Slovakia', SI:'Slovenia',
+  ES:'Spain', PT:'Portugal', IT:'Italy', BE:'Belgium', IE:'Ireland', LU:'Luxembourg',
+  RU:'Russia', UA:'Ukraine', MD:'Moldova', RO:'Romania', BG:'Bulgaria', HU:'Hungary',
+  TR:'Turkey', GE:'Georgia', AM:'Armenia', KZ:'Kazakhstan', AZ:'Azerbaijan',
+  IL:'Israel', AE:'UAE', IN:'India', JP:'Japan', KR:'South Korea', SG:'Singapore',
+  HK:'Hong Kong', TW:'Taiwan', AU:'Australia', NZ:'New Zealand', BR:'Brazil'
+};
+// Keep in sync with the embedded whitelist served by /flags/{cc}.svg.
+const FLAG_CODES = new Set('at au be bg br ca ch cy cz de dk ee es fi fr gb gr hk hr hu ie il in is it jp kr kz lt lu lv md mx nl no pl pt ro rs ru se sg si sk tr tw ua us za'.split(' '));
+const regions = typeof Intl.DisplayNames === 'function' && new Intl.DisplayNames('en',{type:'region'});
+const code = value => /^[a-z]{2}$/i.test(value) ? value.toUpperCase() : '—';
+const nameOf = cc => countries[cc] || (cc !== '—' && regions && regions.of(cc)) || '—';
+const number = n => Number.isSafeInteger(n) && n >= 0 ? n : '—';
+function mask(value) {
+  const parts = /^(\d{1,3})\.[*x\d]{1,3}\.[*x\d]{1,3}\.(\d{1,3})$/.exec(value);
+  return parts ? `${parts[1]}.*.*.${parts[2]}` : '***';
+}
+function host(value) {
+  const domain = String(value || '').replace(/:\d+$/, '').toLowerCase();
+  if (!/^(?:[a-z0-9-]{1,63}\.)+[a-z]{2,24}$/.test(domain) || /\d+\.\d+\.\d+\.\d+/.test(domain)) return '—';
+  return domain.split('.').slice(-2).join('.');
+}
+function text(el, value) {
+  if (el.textContent !== String(value)) el.textContent = value;
+}
+function setFlag(el, value) {
+  const cc = code(value);
+  const lower = cc === '—' ? '' : cc.toLowerCase();
+  const known = FLAG_CODES.has(lower);
+  const state = known ? `img:${lower}` : `iso:${cc}`;
+  if (el.dataset.flag === state) return;
+  el.dataset.flag = state;
+  el.classList.toggle('iso', !known);
+  el.replaceChildren();
+  if (!known) {
+    el.textContent = cc;
+    return;
+  }
+  const img = document.createElement('img');
+  img.alt = '';
+  img.decoding = 'async';
+  img.draggable = false;
+  img.addEventListener('error', () => {
+    if (el.dataset.flag !== state) return;
+    el.dataset.flag = `iso:${cc}`;
+    el.classList.add('iso');
+    el.replaceChildren(document.createTextNode(cc));
+  }, { once: true });
+  img.src = `/flags/${lower}.svg`;
+  el.append(img);
+}
+
+function ping(el,ms) {
+  const level = ms < 150 ? 'fast' : ms < 350 ? 'medium' : 'slow';
+  for (const name of ['fast','medium','slow']) el.classList.toggle(name, name === level);
+  text(el, `${number(ms)} ms`);
+  return level;
+}
+function uptime(seconds) {
+  return [Math.floor(seconds/3600), Math.floor(seconds/60)%60, seconds%60]
+    .map(n => String(n).padStart(2,'0')).join(':');
+}
+function fmtDuration(seconds) {
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) return '0м';
+  if (seconds < 60) return '<1м';
+  const h = Math.floor(seconds/3600), m = Math.floor(seconds%3600/60);
+  return h > 0 ? `${h}ч ${m}м` : `${m}м`;
+}
+const REASONS = {utc_midnight:'00:00 UTC',retry_after:'по ответу',default:'по умолчанию',manual:'вручную'};
+function clockTime(unix) {
+  if (!Number.isSafeInteger(unix) || unix <= 0) return '';
+  const date = new Date(unix * 1000);
+  return `${String(date.getHours()).padStart(2,'0')}:${String(date.getMinutes()).padStart(2,'0')}`;
+}
+function limitTitle(triggered, until, reason) {
+  const from = clockTime(triggered), reset = clockTime(until), why = REASONS[reason];
+  const start = from ? `Лимит с ${from}` : 'Лимит';
+  const end = reset ? `сброс в ${reset}` : 'сброс';
+  return `${start} · ${end}${why ? ` (${why})` : ''}`;
+}
+function heroLimitText(triggered, until) {
+  const from = clockTime(triggered), reset = clockTime(until) || '—';
+  return from ? `Лимит с ${from} · сброс в ${reset}` : `Лимит · сброс в ${reset}`;
+}
+function limitWho(limit) {
+  const cc = code(limit.country);
+  return `${cc !== '—' ? cc + ' · ' : ''}${mask(limit.ip_masked)}`;
+}
+function limitWhen(limit) {
+  const from = clockTime(limit.triggered_at_unix), reset = clockTime(limit.until_unix), why = REASONS[limit.reason];
+  return `${from ? `с ${from} · ` : ''}сброс${reset ? ` в ${reset}` : ''}${why ? ` (${why})` : ''}`;
+}
+function limitItemText(limit) {
+  const from = clockTime(limit.triggered_at_unix), reset = clockTime(limit.until_unix);
+  return `${limitWho(limit)} · ${from ? `с ${from}, ` : ''}сброс${reset ? ` в ${reset}` : ''}`;
+}
+let statusData = null, pool = [], poolSignature = '', filter = '', busy = '', stopped = false;
+let confirmTimer, toastTimer, pollTimer = null, revision = 0, polling = false, pendingRefresh = false;
+function toast(message,error = false) {
+  clearTimeout(toastTimer);
+  $('toast').classList.toggle('error',error);
+  text($('toast'),message);
+  toastTimer = setTimeout(() => text($('toast'),''),3200);
+}
+function controls() {
+  const rotating = statusData?.rotating || busy === 'hop' || busy === 'select';
+  const state = !statusData ? 'Offline' : rotating ? 'Rotating' : 'Active';
+  if (document.body.dataset.state !== state) document.body.dataset.state = state;
+  text($('state'),state);
+  for (const button of document.querySelectorAll('nav button')) {
+    button.disabled = !statusData || !!busy || !!statusData.rotating;
+    button.setAttribute('aria-busy',String(button.id === busy));
+  }
+  $('cooldown-all').disabled = !statusData || !!busy || !!statusData.rotating;
+  $('mark-limit').disabled = !statusData || !statusData.active_port || !!busy || !!statusData.rotating;
+  $('cooldown-clear-all').disabled = !statusData || !!busy || !!statusData.rotating;
+  $('nodes').inert = !!busy || !!statusData?.rotating || !statusData;
+}
+function setCooldownPop(open) {
+  const pop = $('cooldown-pop');
+  pop.hidden = !open;
+  $('cooldown-all').setAttribute('aria-expanded', String(open));
+}
+function drawCooldownPop(limits) {
+  const pop = $('cooldown-pop'), list = $('cooldown-pop-list');
+  const signature = JSON.stringify(limits);
+  if (pop.dataset.sig === signature) return;
+  pop.dataset.sig = signature;
+  text($('cooldown-pop-title'), `Сохранённые лимиты: ${limits.length}`);
+  list.replaceChildren();
+  if (!limits.length) {
+    const empty = document.createElement('div');
+    empty.className = 'cd-pop-empty';
+    text(empty, 'Нет серверов в лимите');
+    list.append(empty);
+    return;
+  }
+  for (const limit of limits) {
+    const row = document.createElement('div');
+    row.className = 'cd-pop-item';
+    row.title = limitItemText(limit);
+    const who = document.createElement('span');
+    who.className = 'mono';
+    text(who, limitWho(limit));
+    const when = document.createElement('span');
+    when.className = 'sub';
+    text(when, limitWhen(limit));
+    row.append(who, when);
+    list.append(row);
+  }
+}
+function render(st,nodes) {
+  statusData = st;
+  const cc = code(st?.country);
+  setFlag($('flag'), cc);
+  text($('country'), st ? nameOf(cc) : 'Нет подключения');
+  text($('hook'), st ? st.hooked ? 'Hooked' : 'Unhooked' : '—');
+  text($('up'), st ? uptime(st.uptime_secs) : '—');
+  text($('ip'), st ? mask(st.ip_masked) : '—');
+  text($('port'), st ? ':'+number(st.active_port ?? nodes.find(n=>n.active)?.port) : '');
+  if (st) {
+    const level = ping($('ping'),st.latency_ms);
+    text($('quality'),{fast:'Низкая задержка',medium:'Средняя задержка',slow:'Высокая задержка'}[level]);
+  } else {
+    $('ping').className = '';
+    text($('ping'),'—');
+    text($('quality'),'Нет связи');
+    disarm();
+  }
+  const activeCd = Number.isSafeInteger(st?.active_cooldown_remaining_secs) ? st.active_cooldown_remaining_secs : 0;
+  $('hero-cd').hidden = activeCd <= 0;
+  if (activeCd > 0) {
+    const activeUntil = Number.isSafeInteger(st?.active_cooldown_until) && st.active_cooldown_until > 0
+      ? st.active_cooldown_until : Math.floor(Date.now()/1000) + activeCd;
+    $('hero-cd').title = limitTitle(st?.cooldown_triggered_at, activeUntil, st?.active_cooldown_reason);
+    text($('hero-cd'), heroLimitText(st?.cooldown_triggered_at, activeUntil));
+  } else {
+    $('hero-cd').removeAttribute('title');
+  }
+  const limits = Array.isArray(st?.cooldowns) ? st.cooldowns : [];
+  const cdNodes = Math.max(Number.isSafeInteger(st?.cooldown_nodes) ? st.cooldown_nodes : 0, limits.length);
+  const cdAll = $('cooldown-all');
+  cdAll.hidden = cdNodes <= 0;
+  if (cdNodes > 0) {
+    text(cdAll, `В лимите: ${cdNodes}`);
+    cdAll.title = limits.length ? limits.map(limitItemText).join('\n') : 'Сохранённые лимиты по серверам';
+    cdAll.setAttribute('aria-label', `Серверы в лимите: ${cdNodes}. Нажмите, чтобы открыть список`);
+    drawCooldownPop(limits);
+  } else {
+    cdAll.removeAttribute('title');
+    setCooldownPop(false);
+    drawCooldownPop([]);
+  }
+  text($('requests'),number(st?.proxied_requests));
+  text($('rotations'),number(st?.rotations));
+  text($('alive'),number(st?.alive_nodes));
+  text($('host'),host(st?.last_host));
+  controls();
+  nodes.sort((a,b) => (a.cooldown_remaining_secs>0)-(b.cooldown_remaining_secs>0)
+    || a.latency_ms-b.latency_ms || a.port-b.port);
+  const signature = JSON.stringify(nodes);
+  if (signature !== poolSignature) {
+    poolSignature = signature;
+    pool = nodes;
+    drawPool();
+  }
+}
+
+function reconcile(parent,items,keyOf,update) {
+  const old = new Map(Array.from(parent.children, el => [el.dataset.key,el]));
+  const top = parent.scrollTop, left = parent.scrollLeft;
+  const focused = document.activeElement;
+  items.forEach((item,index) => {
+    const key = String(keyOf(item));
+    const el = old.get(key) || document.createElement(parent.id === 'nodes' ? 'div' : 'button');
+    old.delete(key);
+    el.dataset.key = key;
+    update(el,item);
+    if (parent.children[index] !== el) parent.insertBefore(el,parent.children[index] || null);
+  });
+  old.forEach(el => el.remove());
+  if (parent.contains(focused) && document.activeElement !== focused) focused.focus({preventScroll:true});
+  parent.scrollTop = top;
+  parent.scrollLeft = left;
+}
+function drawPool() {
+  const codes = [...new Set(pool.map(n => code(n.country)))].sort();
+  if (pool.length && !codes.includes(filter)) filter = '';
+  reconcile($('filters'),['',...codes],cc => cc,(el,cc) => {
+    text(el,cc || `Все (${pool.length})`);
+    el.setAttribute('aria-pressed',String(cc === filter));
+    el.onclick = () => { filter = cc; $('nodes').scrollTop = 0; drawPool(); };
+  });
+  const query = $('search').value.toLowerCase().trim();
+  const visible = pool.filter(n => {
+    const cc = code(n.country);
+    return (!filter || cc === filter) && `${cc} ${nameOf(cc)} :${n.port}`.toLowerCase().includes(query);
+  });
+  text($('count'), query || filter ? `${visible.length}/${pool.length}` : '');
+  $('nodes').classList.toggle('filtered', !!query && !!pool.length);
+  reconcile($('nodes'),visible,n => n.port,(el,n) => {
+    if (!el.children.length) {
+      el.className = 'row node-row';
+      el.setAttribute('role','button');
+      el.tabIndex = 0;
+      const country = document.createElement('span');
+      country.className = 'node-country';
+      const flag = document.createElement('span');
+      flag.className = 'flag';
+      const name = document.createElement('span');
+      name.className = 'node-name';
+      country.append(flag,name);
+      const address = document.createElement('span');
+      address.className = 'mono address';
+      const port = document.createElement('span');
+      port.className = 'mono sub';
+      const tail = document.createElement('span');
+      tail.className = 'row-tail';
+      el.append(country,address,port,tail);
+      const badge = document.createElement('span');
+      badge.className = 'cd-badge';
+      badge.hidden = true;
+      const pingEl = document.createElement('span');
+      pingEl.className = 'ping';
+      const clear = document.createElement('button');
+      clear.type = 'button';
+      clear.className = 'cd-clear';
+      clear.textContent = '×';
+      clear.title = 'Сбросить лимит';
+      clear.setAttribute('aria-label','Сбросить лимит');
+      clear.hidden = true;
+      tail.append(badge,pingEl,clear);
+      el._flag = flag;
+      el._name = name;
+      el._address = address;
+      el._port = port;
+      el._badge = badge;
+      el._ping = pingEl;
+      el._clear = clear;
+      el.onclick = () => { if (el.getAttribute('aria-disabled') !== 'true') act('select',Number(el.dataset.key)); };
+      el.onkeydown = e => {
+        if (e.target !== el || (e.key !== 'Enter' && e.key !== ' ')) return;
+        e.preventDefault();
+        if (el.getAttribute('aria-disabled') !== 'true') act('select',Number(el.dataset.key));
+      };
+      clear.onclick = e => { e.stopPropagation(); act('cooldown-clear',Number(el.dataset.key)); };
+    }
+    const cc = code(n.country);
+    setFlag(el._flag,cc);
+    text(el._name,nameOf(cc));
+    text(el._address,mask(n.ip_masked));
+    text(el._port,':'+number(n.port));
+    ping(el._ping,n.latency_ms);
+    const onCd = Number.isSafeInteger(n.cooldown_remaining_secs) && n.cooldown_remaining_secs > 0;
+    el.classList.toggle('on-cd',onCd);
+    el._badge.hidden = !onCd;
+    el._clear.hidden = !onCd;
+    text(el._badge,onCd ? `Лимит ${fmtDuration(n.cooldown_remaining_secs)}` : '');
+    if (onCd) el._badge.title = limitTitle(n.cooldown_triggered_at, n.cooldown_until, n.cooldown_reason);
+    else el._badge.removeAttribute('title');
+    el.setAttribute('aria-pressed',String(!!n.active));
+    el.setAttribute('aria-disabled',String(!!n.active));
+  });
+}
+$('search').addEventListener('input', () => { $('nodes').scrollTop = 0; drawPool(); });
+
+// Only display recognized fields. Never render raw API messages or error bodies.
+const labels = {
+  CONNECT:'Подключение', ROTATE:'Смена IP', SELECT:'Выбор ноды', LIMIT:'Лимит запросов',
+  WARN:'Предупреждение', HOOK:'Состояние хука', ERROR:'Ошибка операции', REPROBE:'Проверка пула',
+  SHUTDOWN:'Остановка', START:'Запуск', INFO:'Событие сервиса'
+};
+function eventRow(raw) {
+  const row = document.createElement('div');
+  const time = document.createElement('time'), badge = document.createElement('b');
+  const type = raw.match(/\b(CONNECT|ROTATE|HOP|SELECT|LIMIT|WARN|HOOK|UNHOOK|REPROBE|SHUTDOWN|START|ERROR)\b/i)?.[1].toUpperCase();
+  const tag = /\bfailed\b/i.test(raw) ? 'ERROR' :
+    raw.includes('Лимит:') ? 'LIMIT' :
+    type === 'HOP' ? 'ROTATE' : type === 'UNHOOK' ? 'HOOK' : type || 'INFO';
+  time.textContent = raw.match(/\d\d:\d\d:\d\d/)?.[0] || '—';
+  badge.className = badge.textContent = tag;
+  let detail = labels[tag];
+  if (tag === 'CONNECT') {
+    const target = host(raw.match(/\bCONNECT\s*:?\s*([a-z0-9.-]+)/i)?.[1]);
+    if (target !== '—') detail = target;
+  } else if (tag === 'SELECT' || tag === 'ROTATE') {
+    const cc = raw.match(/\b[A-Z]{2}(?=\s+\d+\.)/g)?.at(-1);
+    if (cc && countries[cc]) detail = `${cc} · ${countries[cc]}`;
+  } else if (tag === 'LIMIT') {
+    const reasons = {'00:00 UTC':'00:00 UTC','по ответу':'по ответу сервера','по умолчанию':'по умолчанию','вручную':'вручную'};
+    const moved = raw.match(/Лимит:\s*([A-Z]{2})\s*·\s*сброс через\s+([^()]+?)(?:\s*\(([^)]+)\))?\s*$/);
+    const cleared = raw.match(/Лимит:\s*([A-Z]{2})\s+снят\s*$/);
+    if (moved) detail = `${moved[1]} · сброс через ${moved[2].trim()}${moved[3] && reasons[moved[3]] ? ' ('+reasons[moved[3]]+')' : ''}`;
+    else if (cleared) detail = `${cleared[1]} · лимит снят`;
+    else if (/сброшены все/i.test(raw)) detail = 'Все лимиты сброшены';
+  } else if (tag === 'WARN') {
+    detail = /Все живые ноды в лимите/i.test(raw) ? 'Все живые ноды в лимите — выбрана наименее занятая' : labels.WARN;
+  } else if (tag === 'HOOK') detail = /unhook/i.test(raw) ? 'Отключён' : 'Подключён';
+  else if (tag === 'REPROBE' && /done/i.test(raw)) detail = 'Пул обновлён';
+  else if (tag === 'INFO') {
+    const restored = raw.match(/Восстановлено лимитов:\s*\d+(?:\s*—[^\n]*)?/);
+    if (restored) detail = restored[0];
+  }
+  row.append(time,badge,detail);
+  return row;
+}
+const log = $('events');
+let previous = [], follow = true;
+function updateLog(next) {
+  let overlap = Math.min(previous.length,next.length);
+  while (overlap && !previous.slice(-overlap).every((v,i) => v === next[i])) overlap--;
+  previous = next;
+  if (overlap === next.length) return;
+  if (!log.hidden) follow = log.scrollHeight-log.scrollTop-log.clientHeight < 4;
+  for (const item of next.slice(overlap)) log.append(eventRow(item));
+  while (log.childElementCount > 300) log.firstChild.remove();
+  if (follow && !log.hidden) log.scrollTop = log.scrollHeight;
+}
+$('clear').onclick = () => { log.replaceChildren(); follow = true; };
+$('toggle').onclick = () => {
+  if (!log.hidden) follow = log.scrollHeight-log.scrollTop-log.clientHeight < 4;
+  log.hidden = !log.hidden;
+  $('toggle').setAttribute('aria-expanded',String(!log.hidden));
+  if (follow && !log.hidden) log.scrollTop = log.scrollHeight;
+};
+
+async function request(path,method = 'GET') {
+  const response = await fetch('/'+path,{method, cache:'no-store', credentials:'omit',
+    redirect:'error', signal:AbortSignal.timeout(path === 'reprobe' ? 120000 : 6000)});
+  if (!response.ok) throw new Error(String(response.status));
+  return response.json();
+}
+async function refresh() {
+  if (stopped || document.hidden) return;
+  if (polling) { pendingRefresh = true; return; }
+  polling = true;
+  pendingRefresh = false;
+  const version = revision;
+  try {
+    const [st,nodes,logs] = await Promise.all(['status','nodes','logs'].map(path => request(path)));
+    if (version !== revision) return;
+    if (st.uptime_secs < statusData?.uptime_secs) previous = [];
+    render(st,nodes);
+    updateLog(logs.events);
+  } catch {
+    if (version === revision && !busy) render(null,[]);
+  } finally {
+    polling = false;
+    if ((version !== revision || pendingRefresh) && !busy && !stopped && !document.hidden) {
+      pendingRefresh = false;
+      refresh();
+    }
+  }
+}
+function startPolling() {
+  if (pollTimer === null && !stopped && !document.hidden) pollTimer = setInterval(refresh,1500);
+}
+function stopPolling() {
+  if (pollTimer !== null) { clearInterval(pollTimer); pollTimer = null; }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { stopPolling(); return; }
+  refresh();
+  startPolling();
+});
+function disarm() {
+  clearTimeout(confirmTimer);
+  confirmTimer = null;
+  $('shutdown').classList.remove('confirm');
+  text($('shutdown').lastElementChild,'Остановить');
+}
+async function act(action,port) {
+  if (busy || !statusData || statusData.rotating || stopped) return;
+  disarm();
+  busy = action;
+  revision++;
+  controls();
+  try {
+    if (action === 'mark-limit') {
+      const activePort = statusData.active_port;
+      if (!activePort) throw new Error('400');
+      await request(`cooldown/set?port=${activePort}`,'POST');
+      try {
+        const hopped = await request('hop','POST');
+        toast(`Лимит отмечен · IP изменён · ${code(hopped.country)}`);
+      } catch {
+        toast('Лимит отмечен, но свободных нод нет', true);
+      }
+      return;
+    }
+    const endpoint = action === 'select' ? `select?port=${port}` :
+      action === 'cooldown-clear' ? `cooldown/clear?port=${port}` :
+      action === 'cooldown-clear-all' ? 'cooldown/clear?all=1' : action;
+    const result = await request(endpoint,'POST');
+    if (action === 'shutdown') {
+      stopped = true;
+      stopPolling();
+      render(null,[]);
+      toast('Остановка запрошена. Окно можно закрыть.');
+    } else if (action === 'cooldown-clear' || action === 'cooldown-clear-all') {
+      if (action === 'cooldown-clear-all') setCooldownPop(false);
+      toast(action === 'cooldown-clear' ? 'Лимит снят' : 'Все лимиты сброшены');
+    } else {
+      toast(action === 'reprobe' ? `Пул обновлён · ${number(result.unique_ips)} нод` :
+        `${action === 'hop' ? 'IP изменён' : 'Нода выбрана'} · ${code(result.country)}`);
+    }
+  } catch (error) {
+    toast(error.message === '409' ? 'Смена IP пока недоступна' :
+      error.message === '503' ? 'Нет доступных нод' : 'Не удалось выполнить команду', true);
+  } finally {
+    revision++;
+    busy = '';
+    controls();
+    refresh();
+  }
+}
+$('hop').onclick = () => act('hop');
+$('reprobe').onclick = () => act('reprobe');
+$('mark-limit').onclick = () => act('mark-limit');
+$('hero').addEventListener('contextmenu', e => { e.preventDefault(); act('mark-limit'); });
+$('cooldown-all').onclick = e => {
+  e.stopPropagation();
+  setCooldownPop($('cooldown-pop').hidden);
+};
+$('cooldown-clear-all').onclick = () => { setCooldownPop(false); act('cooldown-clear-all'); };
+document.addEventListener('click', e => {
+  if (!$('cooldown-pop').hidden && !e.target.closest?.('#cooldown-pop, #cooldown-all')) setCooldownPop(false);
+});
+$('shutdown').onclick = () => {
+  if (confirmTimer) return act('shutdown');
+  $('shutdown').classList.add('confirm');
+  text($('shutdown').lastElementChild,'Точно остановить?');
+  confirmTimer = setTimeout(disarm,4000);
+};
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') { disarm(); setCooldownPop(false); }
+  if (e.repeat || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing) return;
+  if (e.code === 'KeyH' && !e.target.closest?.('input,textarea,[contenteditable]')) act('hop');
+});
+drawPool();
+if (!document.hidden) {
+  refresh();
+  startPolling();
+}
+</script>
+</body>
+</html>
