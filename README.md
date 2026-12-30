@@ -17,10 +17,10 @@ The window comes with WebView2, which is built into Windows 11. Keep `config.tom
 
 - Press `H` in the window to switch routes, or click a node to select it.
 - ExitLane watches `opencode.log` for OpenCode Zen/Free rate-limit errors and puts the active node's external IP on a personal cooldown. It parses `Resets 00:00 UTC`, `retry-after` / `retrying in Ns` delays and otherwise uses the configured default; smart rotation skips nodes on cooldown, cooldowns persist in `runtime/cooldowns.json`, and the UI shows the remaining time.
-- Hover a node on cooldown and click `×` to clear its cooldown, or click `КД: N` in the node list header to clear all cooldowns.
+- Hover a node on cooldown and click `×` to clear its cooldown, or click `В лимите: N` in the node list header to inspect or clear all cooldowns.
 - Closing the window (`X`) hides it to the system tray; the proxy keeps running.
 - Click the tray icon to reopen the window. The tray menu has `Open ExitLane`, `Hop IP` and `Quit`.
-- Click `Stop` in the window or `Quit` in the tray to stop cleanly: ExitLane removes the proxy variables from the OpenCode service, restarts it and stops Xray.
+- Click `Остановить` in the window or `Quit` in the tray to stop cleanly: ExitLane removes the proxy variables from the OpenCode service, restarts it and stops Xray.
 
 With `auto_hook_service = true`, ExitLane points the OpenCode service at the local proxy and restarts it on startup. If ExitLane exits unexpectedly, run `unhook.bat` to reset the service.
 

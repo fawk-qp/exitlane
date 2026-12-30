@@ -41,6 +41,8 @@ svg { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.75
 #state::before { content:""; width:8px; height:8px; border-radius:50%; background:var(--muted) }
 [data-state=Active] #state::before { background:var(--good) }
 [data-state=Rotating] #state::before { background:var(--warn); animation:blink 1s ease-in-out infinite }
+[data-state=XrayDown] #state { color:var(--bad) }
+[data-state=XrayDown] #state::before { background:var(--bad) }
 @keyframes blink { 50% { opacity:.5 } }
 .hook { border:1px solid var(--line); border-radius:4px; padding:0 8px; height:24px; gap:4px }
 .hook svg { width:14px }
@@ -73,7 +75,7 @@ svg { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.75
 .cd-note[hidden] { display:none }
 .fast { color:var(--good) }
 .medium { color:var(--warn) }
-.slow,#events .ERROR,#toast.error { color:var(--bad) }
+.slow,#events .ERROR,#events .ERR,#events .XRAY.bad,#toast.error { color:var(--bad) }
 .metrics { grid-column:1/-1; display:grid; grid-template-columns:1fr 1fr 1.1fr 1.6fr;
   border-top:1px solid var(--line); padding-top:12px; gap:8px }
 .metrics div { min-width:0 }
@@ -139,26 +141,24 @@ button[aria-busy=true]::before { content:""; width:12px; height:12px; border:2px
 #nodes,#events { overflow:auto; min-height:0; overscroll-behavior:contain; border-top:1px solid rgba(255,255,255,0.035) }
 #nodes { overflow-anchor:none; scrollbar-gutter:stable; padding-bottom:12px;
   mask-image:linear-gradient(to bottom,#000 calc(100% - 14px),transparent) }
-.row,.node-row { width:100%; min-width:0; display:grid; grid-template-columns:minmax(0,1fr) 14ch 7ch max-content;
+.row,.node-row { width:100%; min-width:0; display:grid; grid-template-columns:minmax(0,1fr) 13ch 6.5ch 58px;
   align-items:center; column-gap:10px;
   height:36px; line-height:20px; text-align:left; font-family:inherit; font-size:13px; font-weight:400; color:inherit;
   background:transparent; border:none; border-left:2px solid transparent; border-radius:0;
   padding:0 14px 0 12px; cursor:pointer; user-select:none; transition:background-color .12s,opacity .15s }
-.node-country { display:flex; align-items:center; gap:9px; min-width:0; height:100% }
-.node-country .node-name { flex:1 1 auto; line-height:20px }
+.node-country { display:flex; align-items:center; gap:8px; min-width:0; height:100% }
+.node-country .node-name { flex:0 1 auto; min-width:0; line-height:20px }
 .row:hover { background:var(--row-hover) }
 .row .mono { font-size:12px; line-height:20px; white-space:nowrap }
-.row > span:last-child { white-space:nowrap; text-align:right; flex-shrink:0 }
+.row .ping { white-space:nowrap; text-align:right; line-height:20px }
 .row[aria-pressed=true] { background:var(--row-active); border-left-color:var(--accent); cursor:default }
 .row[aria-pressed=true]:hover { background:var(--row-active) }
 .row.on-cd { opacity:.58 }
-.row-tail { display:flex; align-items:center; justify-content:flex-end; gap:6px; min-width:0; height:100%; white-space:nowrap }
-.row-tail .ping { flex:none; line-height:20px; white-space:nowrap }
 .cd-badge { display:inline-flex; align-items:center; flex:none; padding:0 6px; height:18px; line-height:1; border-radius:999px; white-space:nowrap;
   font-size:11px; font-weight:500; color:var(--warn); background:rgba(234,179,8,.09);
   border:1px solid rgba(234,179,8,.24) }
 .cd-badge[hidden],.cd-clear[hidden] { display:none }
-.cd-clear { flex:none; width:18px; height:18px; padding:0; border-radius:4px; font-size:14px; line-height:1;
+.cd-clear { flex:none; width:18px; height:18px; padding:0; margin-left:-4px; border-radius:4px; font-size:14px; line-height:1;
   color:var(--sub); opacity:0; pointer-events:none; transition:opacity .12s,background-color .12s,color .12s }
 .row:hover .cd-clear,.row:focus-within .cd-clear,.cd-clear:focus-visible { opacity:1; pointer-events:auto }
 .cd-clear:hover:enabled { background:var(--edge); color:var(--text) }
@@ -173,8 +173,8 @@ button[aria-busy=true]::before { content:""; width:12px; height:12px; border:2px
   font-size:12px; line-height:20px; overflow-wrap:anywhere }
 #events div { display:grid; grid-template-columns:64px 60px minmax(0,1fr); gap:8px }
 #events time,#events b { color:var(--sub); font-weight:400 }
-#events .START,#events .HOOK { color:var(--good) }
-#events .ROTATE,#events .SELECT,#events .LIMIT,#events .WARN { color:var(--warn) }
+#events .START,#events .HOOK,#events .XRAY.ok { color:var(--good) }
+#events .ROTATE,#events .SELECT,#events .LIMIT,#events .SKIP,#events .WARN,#events .XRAY { color:var(--warn) }
 #events .CONNECT { color:var(--text) }
 #events:empty::before,#nodes:empty::before { display:block; padding:12px; color:var(--sub); content:"Событий пока нет" }
 #nodes:empty::before { content:"Нет доступных нод" }
@@ -190,9 +190,8 @@ button[aria-busy=true]::before { content:""; width:12px; height:12px; border:2px
   header { grid-column:1/-1 }
   .pool { grid-area:2/2/5/3 }
   .journal { display:grid; grid-template-rows:auto minmax(0,1fr) }
+  .journal:has(#events[hidden]) { align-self:start }
   #events { height:auto }
-  body:has(#events[hidden]) { grid-template-rows:auto auto auto minmax(0,1fr) auto }
-  body:has(#events[hidden]) :is(.pool,.journal,#hero,nav) { grid-area:auto / 1 / auto / -1 }
 }
 @media(max-width:540px) {
   .pool .heading:has(#cooldown-all:not([hidden])) .sort { display:none }
@@ -206,7 +205,7 @@ button[aria-busy=true]::before { content:""; width:12px; height:12px; border:2px
 @media(max-width:480px) {
   body { padding:8px; gap:8px }
   .hook svg { display:none }
-  .row { grid-template-columns:minmax(0,1fr) 11ch 6ch max-content; column-gap:6px; padding:0 12px 0 8px }
+  .row { grid-template-columns:minmax(0,1fr) 11.5ch 6ch 54px; column-gap:6px; padding:0 12px 0 8px }
   #hero { padding:12px }
   .identity h2 { font-size:18px }
   #ping { font-size:20px }
@@ -217,12 +216,12 @@ button[aria-busy=true]::before { content:""; width:12px; height:12px; border:2px
   #hop { grid-column:1/-1 }
   body { min-height:660px }
   .metrics { grid-template-columns:1fr 1fr 1.2fr 1.6fr }
-  .row { grid-template-columns:minmax(0,1fr) 6ch max-content }
+  .row { grid-template-columns:minmax(0,1fr) 6ch 54px }
   .row .address { display:none }
 }
 @media(max-width:360px) {
   .metrics { grid-template-columns:1fr 1fr }
-  .row { grid-template-columns:minmax(0,1fr) 5ch max-content; column-gap:4px }
+  .row { grid-template-columns:minmax(0,1fr) 5.5ch 50px; column-gap:4px }
   body { min-height:728px }
 }
 @media(prefers-reduced-motion:reduce) { *,*::before { animation:none!important; transition:none!important } }
@@ -300,8 +299,11 @@ const code = value => /^[a-z]{2}$/i.test(value) ? value.toUpperCase() : '—';
 const nameOf = cc => countries[cc] || (cc !== '—' && regions && regions.of(cc)) || '—';
 const number = n => Number.isSafeInteger(n) && n >= 0 ? n : '—';
 function mask(value) {
-  const parts = /^(\d{1,3})\.[*x\d]{1,3}\.[*x\d]{1,3}\.(\d{1,3})$/.exec(value);
-  return parts ? `${parts[1]}.*.*.${parts[2]}` : '***';
+  const v4 = /^(\d{1,3})\.[*x\d]{1,3}\.[*x\d]{1,3}\.(\d{1,3})$/.exec(value);
+  if (v4) return `${v4[1]}.*.*.${v4[2]}`;
+  const v6 = /^([0-9a-fA-F]{1,4}):\*:([0-9a-fA-F]{1,4})$/.exec(value);
+  if (v6) return `${v6[1].toLowerCase()}:*:${v6[2].toLowerCase()}`;
+  return '***';
 }
 function host(value) {
   const domain = String(value || '').replace(/:\d+$/, '').toLowerCase();
@@ -391,18 +393,20 @@ function toast(message,error = false) {
   toastTimer = setTimeout(() => text($('toast'),''),3200);
 }
 function controls() {
+  const xrayDown = !!statusData && statusData.xray_alive === false;
   const rotating = statusData?.rotating || busy === 'hop' || busy === 'select';
-  const state = !statusData ? 'Offline' : rotating ? 'Rotating' : 'Active';
+  const state = !statusData ? 'Offline' : xrayDown ? 'XrayDown' : rotating ? 'Rotating' : 'Active';
   if (document.body.dataset.state !== state) document.body.dataset.state = state;
-  text($('state'),state);
+  text($('state'), xrayDown ? 'Xray остановлен' : state);
   for (const button of document.querySelectorAll('nav button')) {
-    button.disabled = !statusData || !!busy || !!statusData.rotating;
+    const blockedByXray = xrayDown && button.id !== 'shutdown';
+    button.disabled = !statusData || !!busy || !!statusData.rotating || blockedByXray;
     button.setAttribute('aria-busy',String(button.id === busy));
   }
   $('cooldown-all').disabled = !statusData || !!busy || !!statusData.rotating;
-  $('mark-limit').disabled = !statusData || !statusData.active_port || !!busy || !!statusData.rotating;
+  $('mark-limit').disabled = !statusData || !statusData.active_port || !!busy || !!statusData.rotating || xrayDown;
   $('cooldown-clear-all').disabled = !statusData || !!busy || !!statusData.rotating;
-  $('nodes').inert = !!busy || !!statusData?.rotating || !statusData;
+  $('nodes').inert = !!busy || !!statusData?.rotating || !statusData || xrayDown;
 }
 function setCooldownPop(open) {
   const pop = $('cooldown-pop');
@@ -447,8 +451,14 @@ function render(st,nodes) {
   text($('ip'), st ? mask(st.ip_masked) : '—');
   text($('port'), st ? ':'+number(st.active_port ?? nodes.find(n=>n.active)?.port) : '');
   if (st) {
-    const level = ping($('ping'),st.latency_ms);
-    text($('quality'),{fast:'Низкая задержка',medium:'Средняя задержка',slow:'Высокая задержка'}[level]);
+    if (st.xray_alive === false) {
+      $('ping').className = 'slow';
+      text($('ping'),'—');
+      text($('quality'),'Xray остановлен');
+    } else {
+      const level = ping($('ping'),st.latency_ms);
+      text($('quality'),{fast:'Низкая задержка',medium:'Средняя задержка',slow:'Высокая задержка'}[level]);
+    }
   } else {
     $('ping').className = '';
     text($('ping'),'—');
@@ -537,19 +547,9 @@ function drawPool() {
       flag.className = 'flag';
       const name = document.createElement('span');
       name.className = 'node-name';
-      country.append(flag,name);
-      const address = document.createElement('span');
-      address.className = 'mono address';
-      const port = document.createElement('span');
-      port.className = 'mono sub';
-      const tail = document.createElement('span');
-      tail.className = 'row-tail';
-      el.append(country,address,port,tail);
       const badge = document.createElement('span');
       badge.className = 'cd-badge';
       badge.hidden = true;
-      const pingEl = document.createElement('span');
-      pingEl.className = 'ping';
       const clear = document.createElement('button');
       clear.type = 'button';
       clear.className = 'cd-clear';
@@ -557,7 +557,14 @@ function drawPool() {
       clear.title = 'Сбросить лимит';
       clear.setAttribute('aria-label','Сбросить лимит');
       clear.hidden = true;
-      tail.append(badge,pingEl,clear);
+      country.append(flag,name,badge,clear);
+      const address = document.createElement('span');
+      address.className = 'mono address';
+      const port = document.createElement('span');
+      port.className = 'mono sub';
+      const pingEl = document.createElement('span');
+      pingEl.className = 'ping';
+      el.append(country,address,port,pingEl);
       el._flag = flag;
       el._name = name;
       el._address = address;
@@ -595,14 +602,16 @@ $('search').addEventListener('input', () => { $('nodes').scrollTop = 0; drawPool
 // Only display recognized fields. Never render raw API messages or error bodies.
 const labels = {
   CONNECT:'Подключение', ROTATE:'Смена IP', SELECT:'Выбор ноды', LIMIT:'Лимит запросов',
-  WARN:'Предупреждение', HOOK:'Состояние хука', ERROR:'Ошибка операции', REPROBE:'Проверка пула',
-  SHUTDOWN:'Остановка', START:'Запуск', INFO:'Событие сервиса'
+  SKIP:'Пропуск события', WARN:'Предупреждение', HOOK:'Состояние хука', XRAY:'Процесс Xray',
+  ERR:'Ошибка узла', ERROR:'Ошибка операции', REPROBE:'Проверка пула', SHUTDOWN:'Остановка',
+  START:'Запуск', INFO:'Событие сервиса'
 };
 function eventRow(raw) {
   const row = document.createElement('div');
   const time = document.createElement('time'), badge = document.createElement('b');
-  const type = raw.match(/\b(CONNECT|ROTATE|HOP|SELECT|LIMIT|WARN|HOOK|UNHOOK|REPROBE|SHUTDOWN|START|ERROR)\b/i)?.[1].toUpperCase();
-  const tag = /\bfailed\b/i.test(raw) ? 'ERROR' :
+  const type = raw.match(/\b(CONNECT|ROTATE|HOP|SELECT|LIMIT|SKIP|WARN|HOOK|UNHOOK|REPROBE|SHUTDOWN|START|XRAY|ERR|ERROR)\b/i)?.[1].toUpperCase();
+  const tag = type === 'XRAY' ? 'XRAY' : type === 'ERR' ? 'ERR' :
+    /\bfailed\b/i.test(raw) ? 'ERROR' :
     raw.includes('Лимит:') ? 'LIMIT' :
     type === 'HOP' ? 'ROTATE' : type === 'UNHOOK' ? 'HOOK' : type || 'INFO';
   time.textContent = raw.match(/\d\d:\d\d:\d\d/)?.[0] || '—';
@@ -612,22 +621,58 @@ function eventRow(raw) {
     const target = host(raw.match(/\bCONNECT\s*:?\s*([a-z0-9.-]+)/i)?.[1]);
     if (target !== '—') detail = target;
   } else if (tag === 'SELECT' || tag === 'ROTATE') {
-    const cc = raw.match(/\b[A-Z]{2}(?=\s+\d+\.)/g)?.at(-1);
+    const node = raw.match(/->\s*(?:([A-Z]{2})\s+)?((?:\d+\.\*\.\*\.\d+)|(?:[0-9a-fA-F]+:\*:[0-9a-fA-F]+))/);
+    const cc = node?.[1];
     if (cc && countries[cc]) detail = `${cc} · ${countries[cc]}`;
+    else if (node?.[2]) detail = node[2];
+  } else if (tag === 'ERR') {
+    const err = raw.match(/\bERR\s+((?:\d{1,3}\.\*\.\*\.\d{1,3})|(?:[0-9a-fA-F]+:\*:[0-9a-fA-F]+)|(?:\*\*\*)):(\d{1,5})\s+—\s+(connection refused|timed out|connection reset|connection aborted|broken pipe|unexpected eof|unreachable|socks5 error|connect failed)\s*$/);
+    if (err) detail = `${err[1]}:${err[2]} — ${err[3]}`;
+  } else if (tag === 'XRAY') {
+    const stoppedMatch = raw.match(/\bXRAY\s+Остановился\s*\(код\s+([0-9A-Za-z_-]{1,16})\)(?::\s*(port in use|config error|startup failed))?\s*$/);
+    const retryMatch = raw.match(/\bXRAY\s+Ошибка перезапуска\s*\(попытка\s+(\d+\/\d+)\)\s*$/);
+    if (stoppedMatch) {
+      badge.classList.add('bad');
+      detail = `Остановился (код ${stoppedMatch[1]})${stoppedMatch[2] ? ': ' + stoppedMatch[2] : ''}`;
+    } else if (/\bXRAY\s+Перезапущен\s*$/.test(raw)) {
+      badge.classList.add('ok');
+      detail = 'Перезапущен';
+    } else if (retryMatch) {
+      badge.classList.add('bad');
+      detail = `Ошибка перезапуска (попытка ${retryMatch[1]})`;
+    } else if (/\bXRAY\s+Автоперезапуск остановлен\s*$/.test(raw)) {
+      badge.classList.add('bad');
+      detail = 'Автоперезапуск остановлен';
+    }
   } else if (tag === 'LIMIT') {
     const reasons = {'00:00 UTC':'00:00 UTC','по ответу':'по ответу сервера','по умолчанию':'по умолчанию','вручную':'вручную'};
-    const moved = raw.match(/Лимит:\s*([A-Z]{2})\s*·\s*сброс через\s+([^()]+?)(?:\s*\(([^)]+)\))?\s*$/);
-    const cleared = raw.match(/Лимит:\s*([A-Z]{2})\s+снят\s*$/);
-    if (moved) detail = `${moved[1]} · сброс через ${moved[2].trim()}${moved[3] && reasons[moved[3]] ? ' ('+reasons[moved[3]]+')' : ''}`;
-    else if (cleared) detail = `${cleared[1]} · лимит снят`;
+    const label = '((?:[A-Z]{2}\\s+)?(?:(?:\\d+\\.\\*\\.\\*\\.\\d+)|(?:[0-9a-fA-F]+:\\*:[0-9a-fA-F]+)))';
+    const moved = raw.match(new RegExp(`\\bLIMIT\\s+${label}\\s*·\\s*сброс через\\s+([^()]+?)(?:\\s*\\(([^)]+)\\))?\\s*$`));
+    const cleared = raw.match(new RegExp(`\\bLIMIT\\s+${label}\\s+снят\\s*$`));
+    const remaining = moved?.[2]?.trim();
+    if (moved && remaining && /^(?:0м|<1м|\d+м|\d+ч \d+м)$/.test(remaining)) {
+      detail = `${moved[1]} · сброс через ${remaining}${moved[3] && reasons[moved[3]] ? ' ('+reasons[moved[3]]+')' : ''}`;
+    } else if (cleared) detail = `${cleared[1]} · лимит снят`;
     else if (/сброшены все/i.test(raw)) detail = 'Все лимиты сброшены';
+  } else if (tag === 'SKIP') {
+    const label = '((?:[A-Z]{2}\\s+)?(?:(?:\\d+\\.\\*\\.\\*\\.\\d+)|(?:[0-9a-fA-F]+:\\*:[0-9a-fA-F]+)))';
+    const dup = raw.match(new RegExp(`\\bSKIP\\s+Пропуск дубля лимита\\s*\\(${label}\\)\\s*$`));
+    if (dup) detail = `Пропуск дубля лимита (${dup[1]})`;
+    else if (/\bSKIP\s+Пропуск авторотации: активный IP уже сменён\b/.test(raw)) detail = 'Пропуск авторотации: активный IP уже сменён';
+    else if (/\bSKIP\s+Пропуск авторотации\b/.test(raw)) detail = 'Пропуск авторотации';
   } else if (tag === 'WARN') {
-    detail = /Все живые ноды в лимите/i.test(raw) ? 'Все живые ноды в лимите — выбрана наименее занятая' : labels.WARN;
-  } else if (tag === 'HOOK') detail = /unhook/i.test(raw) ? 'Отключён' : 'Подключён';
-  else if (tag === 'REPROBE' && /done/i.test(raw)) detail = 'Пул обновлён';
+    const soonest = raw.match(/Все живые ноды в лимите.*?\(сброс через\s+((?:0м|<1м|\d+м|\d+ч \d+м))\)/i);
+    if (soonest) detail = `Все живые ноды в лимите — ближайший сброс через ${soonest[1]}`;
+    else detail = /Все живые ноды в лимите/i.test(raw) ? 'Все живые ноды в лимите — выбрана с ближайшим сбросом' : labels.WARN;
+  } else if (tag === 'HOOK') {
+    detail = /\bfailed\b/i.test(raw) ? 'Ошибка подключения' : /unhook/i.test(raw) ? 'Отключён' : 'Подключён';
+  } else if (tag === 'ERROR') {
+    if (/\bHOOK\b/i.test(raw)) detail = 'Ошибка подключения хука';
+    else if (/\bREPROBE\b/i.test(raw)) detail = 'Ошибка проверки пула';
+  } else if (tag === 'REPROBE' && /done/i.test(raw)) detail = 'Пул обновлён';
   else if (tag === 'INFO') {
     const restored = raw.match(/Восстановлено лимитов:\s*\d+(?:\s*—[^\n]*)?/);
-    if (restored) detail = restored[0];
+    if (restored) detail = restored[0].replace(/\?\?\s+/g, '');
   }
   row.append(time,badge,detail);
   return row;

@@ -158,8 +158,27 @@ impl Config {
         if cfg.max_nodes == 0 {
             anyhow::bail!("max_nodes must be greater than 0");
         }
+        if cfg.proxy_port == 0 {
+            anyhow::bail!("proxy_port must be greater than 0");
+        }
+        if cfg.control_port == 0 {
+            anyhow::bail!("control_port must be greater than 0");
+        }
+        if cfg.pool_base_port == 0 {
+            anyhow::bail!("pool_base_port must be greater than 0");
+        }
         if cfg.proxy_port == cfg.control_port {
             anyhow::bail!("proxy_port and control_port must be distinct");
+        }
+        let pool_span = cfg.max_nodes.saturating_sub(1);
+        let pool_end =
+            u32::from(cfg.pool_base_port).saturating_add(pool_span.min(u32::MAX as usize) as u32);
+        if cfg.max_nodes > usize::from(u16::MAX) || pool_end > u32::from(u16::MAX) {
+            anyhow::bail!(
+                "pool_base_port ({}) with max_nodes ({}) exceeds maximum port 65535",
+                cfg.pool_base_port,
+                cfg.max_nodes
+            );
         }
         let mode = cfg.zen_cooldown_mode.trim().to_ascii_lowercase();
         if mode != "utc_midnight" && mode != "fixed" {
@@ -287,6 +306,40 @@ mod tests {
         .unwrap();
         let cfg = Config::load(&config_path).unwrap();
         assert_eq!(cfg.runtime_dir, dir.join("runtime"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_zero_ports_and_pool_port_overflow() {
+        let dir = std::env::temp_dir().join(format!(
+            "exitlane-config-ports-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.toml");
+
+        for invalid in [
+            "subscription_url = \"http://example.invalid/sub\"\nproxy_port = 0\n",
+            "subscription_url = \"http://example.invalid/sub\"\ncontrol_port = 0\n",
+            "subscription_url = \"http://example.invalid/sub\"\npool_base_port = 0\n",
+            "subscription_url = \"http://example.invalid/sub\"\npool_base_port = 65500\nmax_nodes = 60\n",
+        ] {
+            std::fs::write(&config_path, invalid).unwrap();
+            assert!(Config::load(&config_path).is_err(), "expected error for: {invalid}");
+        }
+
+        // Exact boundary 65530 + (6 - 1) = 65535 is valid.
+        std::fs::write(
+            &config_path,
+            "subscription_url = \"http://example.invalid/sub\"\npool_base_port = 65530\nmax_nodes = 6\n",
+        )
+        .unwrap();
+        assert!(Config::load(&config_path).is_ok());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

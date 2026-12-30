@@ -1,5 +1,5 @@
 use crate::subscription::PoolSlot;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -43,6 +43,7 @@ pub async fn probe_pool(
     slots: &[PoolSlot],
     timeout_secs: u64,
     max_latency_ms: u64,
+    limited_ips: &HashSet<String>,
 ) -> ProbeSummary {
     let sem = Arc::new(Semaphore::new(PROBE_CONCURRENCY));
     let mut handles = Vec::with_capacity(slots.len());
@@ -73,23 +74,34 @@ pub async fn probe_pool(
     let mut unique_nodes: Vec<LiveNode> = best_by_ip.into_values().collect();
     unique_nodes.sort_by_key(|n| (n.latency_ms, n.slot_index));
     let unique_before_filter = unique_nodes.len();
-
-    if max_latency_ms > 0 {
-        let fast: Vec<LiveNode> = unique_nodes
-            .iter()
-            .filter(|n| n.latency_ms <= max_latency_ms)
-            .cloned()
-            .collect();
-        if fast.len() >= 5 {
-            unique_nodes = fast;
-        }
-    }
+    unique_nodes = filter_nodes_by_latency(unique_nodes, max_latency_ms, limited_ips);
 
     ProbeSummary {
         total_slots: slots.len(),
         alive_total,
         unique_before_filter,
         unique_nodes,
+    }
+}
+
+pub fn filter_nodes_by_latency(
+    unique_nodes: Vec<LiveNode>,
+    max_latency_ms: u64,
+    limited_ips: &HashSet<String>,
+) -> Vec<LiveNode> {
+    if max_latency_ms == 0 {
+        return unique_nodes;
+    }
+    let fast: Vec<LiveNode> = unique_nodes
+        .iter()
+        .filter(|n| n.latency_ms <= max_latency_ms)
+        .cloned()
+        .collect();
+    let fast_free_count = fast.iter().filter(|n| !limited_ips.contains(&n.ip)).count();
+    if fast_free_count >= 5 {
+        fast
+    } else {
+        unique_nodes
     }
 }
 
@@ -126,8 +138,9 @@ async fn probe_single_slot(slot: PoolSlot, timeout_secs: u64) -> Option<LiveNode
 
     let full_ip = ip.filter(|s| !s.is_empty())?;
     let country = loc
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "??".to_string());
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+        .unwrap_or_default();
 
     let mut hasher = DefaultHasher::new();
     full_ip.hash(&mut hasher);
@@ -158,4 +171,47 @@ pub fn mask_ip(ip: &str) -> String {
         }
     }
     "***".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(slot: usize, latency_ms: u64, ip: &str) -> LiveNode {
+        LiveNode {
+            slot_index: slot,
+            local_port: 42_001 + slot as u16,
+            latency_ms,
+            country: "EE".to_string(),
+            ip: ip.to_string(),
+            ip_masked: mask_ip(ip),
+            ip_hash: slot as u64,
+        }
+    }
+
+    #[test]
+    fn latency_filter_falls_back_when_fast_nodes_are_limited() {
+        let nodes = vec![
+            node(0, 60, "203.0.113.1"),
+            node(1, 70, "203.0.113.2"),
+            node(2, 80, "203.0.113.3"),
+            node(3, 90, "203.0.113.4"),
+            node(4, 100, "203.0.113.5"),
+            node(5, 110, "203.0.113.6"),
+            node(6, 650, "198.51.100.1"),
+            node(7, 720, "198.51.100.2"),
+        ];
+        let all_fast_limited: HashSet<String> = (1..=6).map(|i| format!("203.0.113.{i}")).collect();
+
+        // All 6 fast nodes are limited -> fallback keeps the slower free nodes too.
+        let kept = filter_nodes_by_latency(nodes.clone(), 500, &all_fast_limited);
+        assert_eq!(kept.len(), 8);
+        assert!(kept.iter().any(|n| n.ip == "198.51.100.1"));
+
+        // If 5 fast nodes are free, filter keeps only the fast subset.
+        let one_limited: HashSet<String> = ["203.0.113.1".to_string()].into_iter().collect();
+        let filtered = filter_nodes_by_latency(nodes, 500, &one_limited);
+        assert_eq!(filtered.len(), 6);
+        assert!(filtered.iter().all(|n| n.latency_ms <= 500));
+    }
 }

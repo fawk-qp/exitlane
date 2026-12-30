@@ -15,6 +15,33 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verify tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if (-not ($tag -match '^v(\d+\.\d+\.\d+)$')) {
+            throw "Release tag '$tag' must match vX.Y.Z"
+          }
+          $tagVersion = $Matches[1]
+          $cargoToml = Get-Content -Raw -Path Cargo.toml
+          if (-not ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"')) {
+            throw 'Could not parse version from Cargo.toml'
+          }
+          $cargoVersion = $Matches[1]
+          if ($tagVersion -ne $cargoVersion) {
+            throw "Tag version '$tagVersion' does not match Cargo.toml version '$cargoVersion'"
+          }
+          Write-Host "Verified tag $tag matches Cargo.toml version $cargoVersion"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
       - name: Build ExitLane
         run: cargo build --release --locked
 

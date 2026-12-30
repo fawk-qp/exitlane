@@ -5,6 +5,7 @@ use crate::subscription::PoolSlot;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tao::event_loop::EventLoopProxy;
@@ -128,6 +129,7 @@ pub async fn run_control_server(
         .local_addr()
         .context("Could not read control listener address")?
         .port();
+    let reprobe_in_flight = Arc::new(AtomicBool::new(false));
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
@@ -140,6 +142,7 @@ pub async fn run_control_server(
                     Ok((stream, _)) => {
                         let rot = Arc::clone(&rotator);
                         let sl = Arc::clone(&slots);
+                        let rpf = Arc::clone(&reprobe_in_flight);
                         let stx = shutdown_tx.clone();
                         let gpx = gui_proxy.clone();
                         tokio::spawn(async move {
@@ -148,6 +151,7 @@ pub async fn run_control_server(
                                 port,
                                 rot,
                                 sl,
+                                rpf,
                                 probe_timeout_secs,
                                 max_latency_ms,
                                 stx,
@@ -192,6 +196,7 @@ async fn handle_control(
     port: u16,
     rotator: Arc<NodeRotator>,
     slots: Arc<Vec<PoolSlot>>,
+    reprobe_in_flight: Arc<AtomicBool>,
     probe_timeout_secs: u64,
     max_latency_ms: u64,
     shutdown_tx: watch::Sender<bool>,
@@ -483,8 +488,31 @@ async fn handle_control(
                 .await?;
                 return Ok(());
             }
+            if reprobe_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                write_json_error(
+                    &mut stream,
+                    "409 Conflict",
+                    None,
+                    "Pool reprobe is already in progress",
+                )
+                .await?;
+                return Ok(());
+            }
+            struct ReprobeGuard(Arc<AtomicBool>);
+            impl Drop for ReprobeGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _reprobe_guard = ReprobeGuard(Arc::clone(&reprobe_in_flight));
+
             rotator.push_event("REPROBE: scanning pool...");
-            let summary = probe_pool(&slots, probe_timeout_secs, max_latency_ms).await;
+            let limited_ips = rotator.active_limited_ips().await;
+            let summary =
+                probe_pool(&slots, probe_timeout_secs, max_latency_ms, &limited_ips).await;
             let alive_total = summary.alive_total;
             let unique_count = summary.unique_nodes.len();
             match rotator.replace_nodes(summary.unique_nodes).await {
@@ -770,6 +798,22 @@ async fn write_json_error(
     .await
 }
 
+fn build_response_head(
+    status_line: &str,
+    content_type: &str,
+    allow: Option<&str>,
+    content_length: usize,
+) -> String {
+    let allow_hdr = allow.map(|a| format!("Allow: {a}\r\n")).unwrap_or_default();
+    let cache = match content_type {
+        "image/png" | "image/svg+xml" => "no-cache",
+        _ => "no-store",
+    };
+    format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\n{allow_hdr}Cache-Control: {cache}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n"
+    )
+}
+
 async fn write_http_response(
     stream: &mut TcpStream,
     status_line: &str,
@@ -778,14 +822,7 @@ async fn write_http_response(
     body: &[u8],
     content_length: usize,
 ) -> Result<()> {
-    let allow_hdr = allow.map(|a| format!("Allow: {a}\r\n")).unwrap_or_default();
-    let cache = match content_type {
-        "image/png" | "image/svg+xml" => "no-cache",
-        _ => "no-store",
-    };
-    let head = format!(
-        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\n{allow_hdr}Cache-Control: {cache}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n"
-    );
+    let head = build_response_head(status_line, content_type, allow, content_length);
     tokio::time::timeout(CONTROL_WRITE_TIMEOUT, async {
         stream.write_all(head.as_bytes()).await?;
         if !body.is_empty() {
@@ -871,5 +908,13 @@ mod tests {
         assert_eq!(query_value(query, "missing"), None);
         assert_eq!(query_value(Some("port"), "port"), None);
         assert_eq!(query_value(None, "port"), None);
+    }
+
+    #[test]
+    fn response_headers_include_clickjacking_protection() {
+        let head = build_response_head("200 OK", "text/html; charset=utf-8", None, 42);
+        assert!(head.contains("X-Frame-Options: DENY\r\n"));
+        assert!(head.contains("Content-Security-Policy: frame-ancestors 'none'\r\n"));
+        assert!(head.contains("X-Content-Type-Options: nosniff\r\n"));
     }
 }

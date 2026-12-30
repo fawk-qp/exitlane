@@ -1,10 +1,10 @@
 use crate::cooldown::{stronger_reset, LimitReset};
-use crate::proxy::NodeRotator;
+use crate::proxy::{ActiveToken, NodeRotator};
 use regex::Regex;
 use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::watch;
@@ -17,6 +17,54 @@ const TRIGGER_PATTERN: &str = r#"(?i)(free tier daily limit reached|free usage l
 const IGNORED_ERROR_LOWER: &str = "subscription_sharing_usage_limit_exceeded";
 const MIN_RETRY_SECS: u64 = 60;
 const MAX_RETRY_SECS: u64 = 86_400;
+const MAX_LIMIT_DEBOUNCE_SECS: u64 = 3;
+const SAME_IP_DEBOUNCE_SECS: u64 = 5;
+
+fn limit_debounce(cooldown_secs: u64) -> Duration {
+    Duration::from_secs(cooldown_secs.min(MAX_LIMIT_DEBOUNCE_SECS))
+}
+
+struct LimitStamp {
+    ip: String,
+    generation: u64,
+    at: Instant,
+}
+
+struct LimitDebouncer {
+    debounce: Duration,
+    last: Option<LimitStamp>,
+}
+
+impl LimitDebouncer {
+    fn new(debounce: Duration) -> Self {
+        Self {
+            debounce,
+            last: None,
+        }
+    }
+
+    fn is_duplicate(&self, token: &ActiveToken) -> bool {
+        let Some(last) = &self.last else {
+            return false;
+        };
+        let elapsed = last.at.elapsed();
+        let same_ip_window = self
+            .debounce
+            .max(Duration::from_secs(SAME_IP_DEBOUNCE_SECS));
+        let same_unswitched_ip =
+            last.ip == token.ip && last.generation == token.generation && elapsed < same_ip_window;
+        let recent_burst = elapsed < self.debounce;
+        same_unswitched_ip || recent_burst
+    }
+
+    fn record(&mut self, token: &ActiveToken) {
+        self.last = Some(LimitStamp {
+            ip: token.ip.clone(),
+            generation: token.generation,
+            at: Instant::now(),
+        });
+    }
+}
 
 struct LimitParser {
     resets_utc: Regex,
@@ -76,15 +124,19 @@ pub async fn run_log_watcher(
         }
     };
 
-    let mut offset: u64 = tokio::fs::metadata(&log_path)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let (mut offset, mut last_identity): (u64, Option<FileIdentity>) =
+        match query_file_state(&log_path).await {
+            Some((len, id)) => (len, Some(id)),
+            None => (0, None),
+        };
     let mut partial: Vec<u8> = Vec::new();
+    let debounce = limit_debounce(cooldown_secs);
+    let mut debouncer = LimitDebouncer::new(debounce);
 
     info!(
         start_offset = offset,
         cooldown_secs = cooldown_secs,
+        debounce_ms = debounce.as_millis() as u64,
         "Log watcher started"
     );
 
@@ -97,15 +149,14 @@ pub async fn run_log_watcher(
                 }
             }
             _ = ticker.tick() => {
-                let meta = match tokio::fs::metadata(&log_path).await {
-                    Ok(m) => m,
-                    Err(_) => continue,
+                let Some((file_len, identity)) = query_file_state(&log_path).await else {
+                    continue;
                 };
-                let file_len = meta.len();
-                if file_len < offset {
+                if last_identity.as_ref().is_some_and(|prev| *prev != identity) || file_len < offset {
                     offset = 0;
                     partial.clear();
                 }
+                last_identity = Some(identity);
                 if file_len == offset {
                     continue;
                 }
@@ -148,12 +199,124 @@ pub async fn run_log_watcher(
                 }
 
                 if let Some(reset) = pending_reset {
-                    warn!("Detected OpenCode rate/free limit error in log");
-                    rotator.apply_log_limit(reset, cooldown_secs).await;
+                    let token = rotator.active_token().await;
+                    if debouncer.is_duplicate(&token) {
+                        warn!(
+                            country = %token.country,
+                            ip = %token.ip_masked,
+                            "Skipping duplicate limit event (debounce)"
+                        );
+                        rotator.push_event(format!(
+                            "SKIP Пропуск дубля лимита ({})",
+                            token.label()
+                        ));
+                    } else {
+                        debouncer.record(&token);
+                        warn!("Detected OpenCode rate/free limit error in log");
+                        rotator.apply_log_limit(token, reset).await;
+                    }
                 }
             }
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    volume_serial: u64,
+    file_index: u64,
+    creation_time: u64,
+}
+
+async fn query_file_state(path: &std::path::Path) -> Option<(u64, FileIdentity)> {
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || query_file_state_sync(&owned))
+        .await
+        .ok()
+        .and_then(Result::ok)
+}
+
+#[cfg(windows)]
+fn query_file_state_sync(path: &std::path::Path) -> std::io::Result<(u64, FileIdentity)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    extern "system" {
+        fn GetFileInformationByHandle(
+            h_file: *mut core::ffi::c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_ALL)
+        .open(path)?;
+
+    let mut info = ByHandleFileInformation::default();
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let len = (u64::from(info.file_size_high) << 32) | u64::from(info.file_size_low);
+    let creation_time =
+        (u64::from(info.creation_time.high) << 32) | u64::from(info.creation_time.low);
+    let file_index = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+    Ok((
+        len,
+        FileIdentity {
+            volume_serial: u64::from(info.volume_serial_number),
+            file_index,
+            creation_time,
+        },
+    ))
+}
+
+#[cfg(not(windows))]
+fn query_file_state_sync(path: &std::path::Path) -> std::io::Result<(u64, FileIdentity)> {
+    let meta = std::fs::metadata(path)?;
+    #[cfg(unix)]
+    let id = {
+        use std::os::unix::fs::MetadataExt;
+        FileIdentity {
+            volume_serial: meta.dev(),
+            file_index: meta.ino(),
+            creation_time: 0,
+        }
+    };
+    #[cfg(not(unix))]
+    let id = FileIdentity {
+        volume_serial: 0,
+        file_index: 0,
+        creation_time: 0,
+    };
+    Ok((meta.len(), id))
 }
 
 fn note_limit_line(
@@ -328,6 +491,73 @@ mod tests {
             parser().parse(r#"level=ERROR "retryAfter": 180"#),
             LimitReset::AfterSecs(180)
         );
+    }
+
+    #[test]
+    fn limit_debounce_is_capped_to_short_pause() {
+        assert_eq!(limit_debounce(25), Duration::from_secs(3));
+        assert_eq!(limit_debounce(2), Duration::from_secs(2));
+        assert_eq!(limit_debounce(0), Duration::from_secs(0));
+    }
+
+    fn token(ip: &str, ip_masked: &str, country: &str, generation: u64) -> ActiveToken {
+        ActiveToken {
+            ip: ip.to_string(),
+            ip_masked: ip_masked.to_string(),
+            country: country.to_string(),
+            generation,
+        }
+    }
+
+    #[test]
+    fn debounce_skips_burst_duplicate_but_allows_new_ip_after_short_pause() {
+        let mut debouncer = LimitDebouncer::new(Duration::from_secs(3));
+        let first = token("203.0.113.10", "203.*.*.10", "EE", 0);
+        let next_ip = token("198.51.100.20", "198.*.*.20", "SE", 1);
+
+        assert!(!debouncer.is_duplicate(&first));
+        debouncer.record(&first);
+        assert!(debouncer.is_duplicate(&next_ip));
+        assert!(debouncer.is_duplicate(&first));
+
+        debouncer.last.as_mut().unwrap().at = Instant::now() - Duration::from_secs(3);
+        assert!(!debouncer.is_duplicate(&next_ip));
+        debouncer.record(&next_ip);
+        assert!(debouncer.is_duplicate(&next_ip));
+
+        debouncer.last.as_mut().unwrap().at = Instant::now() - Duration::from_secs(3);
+        assert!(debouncer.is_duplicate(&next_ip));
+        let third = token("192.0.2.30", "192.*.*.30", "DE", 2);
+        assert!(!debouncer.is_duplicate(&third));
+
+        // After the short same-IP window expires (5s), the same unswitched IP can trigger again
+        // (e.g., after a manual cooldown clear or failed rotation recovery).
+        debouncer.last.as_mut().unwrap().at =
+            Instant::now() - Duration::from_secs(SAME_IP_DEBOUNCE_SECS);
+        assert!(!debouncer.is_duplicate(&next_ip));
+    }
+
+    #[test]
+    fn file_identity_detects_log_rotation_even_when_new_file_is_larger() {
+        let dir = std::env::temp_dir().join(format!(
+            "exitlane-watcher-test-{}-{}",
+            std::process::id(),
+            crate::cooldown::unix_now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let active = dir.join("opencode.log");
+        let rotated = dir.join("opencode.log.1");
+
+        std::fs::write(&active, "old-short-line\n").unwrap();
+        let (len1, id1) = query_file_state_sync(&active).unwrap();
+
+        std::fs::rename(&active, &rotated).unwrap();
+        std::fs::write(&active, "brand-new-rotated-file-with-longer-content\n").unwrap();
+        let (len2, id2) = query_file_state_sync(&active).unwrap();
+
+        assert!(len2 > len1);
+        assert_ne!(id1, id2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

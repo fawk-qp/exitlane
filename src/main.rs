@@ -17,7 +17,7 @@ use clap::{Parser, Subcommand};
 use config::Config;
 use gui::UserEvent;
 use opencode_service::ServiceHookGuard;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -139,8 +139,14 @@ async fn cmd_probe(cfg: &Config) -> Result<()> {
     let mut xray_proc =
         xray::XrayProcess::spawn(&cfg.xray_exe, &report.pool_config_path, first_port).await?;
 
-    let summary =
-        prober::probe_pool(&report.slots, cfg.probe_timeout_secs, cfg.max_latency_ms).await;
+    let empty_limits = HashSet::new();
+    let summary = prober::probe_pool(
+        &report.slots,
+        cfg.probe_timeout_secs,
+        cfg.max_latency_ms,
+        &empty_limits,
+    )
+    .await;
     xray_proc.shutdown().await;
 
     println!("Subscription format : {}", report.format);
@@ -237,13 +243,27 @@ pub(crate) async fn cmd_start(cfg: &Config, ui: Option<BackendUi>) -> Result<()>
         .map(|s| s.local_port)
         .context("No pool slots generated")?;
 
+    let cooldown_policy =
+        cooldown::CooldownPolicy::new(&cfg.zen_cooldown_mode, cfg.zen_cooldown_default_secs)?;
+    let cooldown_path = cfg.runtime_dir.join("cooldowns.json");
+    info!(
+        runtime_dir = %cfg.runtime_dir.display(),
+        cooldown_state = %cooldown_path.display(),
+        "Loading cooldown state"
+    );
+    let cooldowns = cooldown::CooldownBook::load(cooldown_path).await;
+    let limited_ips: HashSet<String> = cooldowns
+        .active_filtered(cooldown::unix_now())
+        .into_keys()
+        .collect();
+
     let mut xray_proc =
         xray::XrayProcess::spawn(&cfg.xray_exe, &report.pool_config_path, first_port).await?;
 
     let summary = {
         let mut startup_rx = shutdown_rx.clone();
         tokio::select! {
-            summary = prober::probe_pool(&report.slots, cfg.probe_timeout_secs, cfg.max_latency_ms) => summary,
+            summary = prober::probe_pool(&report.slots, cfg.probe_timeout_secs, cfg.max_latency_ms, &limited_ips) => summary,
             _ = wait_until_shutdown(&mut startup_rx) => {
                 xray_proc.shutdown().await;
                 info!("Shutdown requested during startup");
@@ -263,15 +283,6 @@ pub(crate) async fn cmd_start(cfg: &Config, ui: Option<BackendUi>) -> Result<()>
     let alive_total = summary.alive_total;
     let unique_count = summary.unique_nodes.len();
 
-    let cooldown_policy =
-        cooldown::CooldownPolicy::new(&cfg.zen_cooldown_mode, cfg.zen_cooldown_default_secs)?;
-    let cooldown_path = cfg.runtime_dir.join("cooldowns.json");
-    info!(
-        runtime_dir = %cfg.runtime_dir.display(),
-        cooldown_state = %cooldown_path.display(),
-        "Loading cooldown state"
-    );
-    let cooldowns = cooldown::CooldownBook::load(cooldown_path).await;
     let rotator = proxy::NodeRotator::new(summary.unique_nodes, cooldowns, cooldown_policy)?;
     let first = rotator.current().await;
     info!(
@@ -288,6 +299,14 @@ pub(crate) async fn cmd_start(cfg: &Config, ui: Option<BackendUi>) -> Result<()>
     ));
     let slots = Arc::new(report.slots);
 
+    let mut xray_handle = tokio::spawn(xray::run_xray_supervisor(
+        xray_proc,
+        cfg.xray_exe.clone(),
+        report.pool_config_path.clone(),
+        first_port,
+        Arc::clone(&rotator),
+        shutdown_rx.clone(),
+    ));
     let mut proxy_handle = tokio::spawn(proxy::run_proxy(
         proxy_listener,
         Arc::clone(&rotator),
@@ -344,32 +363,37 @@ pub(crate) async fn cmd_start(cfg: &Config, ui: Option<BackendUi>) -> Result<()>
     };
     info!(signal = sig, "Shutting down");
 
-    if let Err(err) = hook_guard.unhook().await {
+    // Signal all background tasks immediately so sockets and child xray.exe close
+    // in parallel with unhooking the OpenCode service.
+    let _ = shutdown_tx.send(true);
+
+    let (unhook_res, tasks_res) = tokio::join!(
+        hook_guard.unhook(),
+        tokio::time::timeout(Duration::from_secs(4), async {
+            if !proxy_handle.is_finished() {
+                let _ = (&mut proxy_handle).await;
+            }
+            if !control_handle.is_finished() {
+                let _ = (&mut control_handle).await;
+            }
+            let _ = (&mut watcher_handle).await;
+            let _ = (&mut xray_handle).await;
+        })
+    );
+
+    if let Err(err) = unhook_res {
         warn!(error = %err, "Failed to unhook OpenCode service during shutdown");
     } else {
         rotator.set_hooked(false);
     }
 
-    let _ = shutdown_tx.send(true);
-
-    if tokio::time::timeout(Duration::from_secs(3), async {
-        if !proxy_handle.is_finished() {
-            let _ = (&mut proxy_handle).await;
-        }
-        if !control_handle.is_finished() {
-            let _ = (&mut control_handle).await;
-        }
-        let _ = (&mut watcher_handle).await;
-    })
-    .await
-    .is_err()
-    {
+    if tasks_res.is_err() {
         proxy_handle.abort();
         control_handle.abort();
         watcher_handle.abort();
+        xray_handle.abort();
     }
 
-    xray_proc.shutdown().await;
     info!("Stopped cleanly");
     notify_quit(&gui_proxy);
     Ok(())

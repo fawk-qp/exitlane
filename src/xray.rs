@@ -1,16 +1,28 @@
+use crate::proxy::NodeRotator;
 use anyhow::{anyhow, Context, Result};
-use std::path::Path;
-use std::process::Stdio;
-use std::time::Duration;
+use regex::Regex;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
+
+const MAX_STDERR_LINES: usize = 24;
+const MAX_STDERR_LINE_CHARS: usize = 160;
+const RESTART_BACKOFF_SECS: &[u64] = &[1, 2, 4, 8, 15, 30];
+const HEALTHY_UPTIME_RESET: Duration = Duration::from_secs(30);
+const MAX_CONSECUTIVE_RESTART_FAILURES: usize = 8;
 
 pub struct XrayProcess {
     child: Child,
     stderr_task: Option<JoinHandle<()>>,
+    stderr_tail: Arc<StdMutex<VecDeque<String>>>,
     #[cfg(windows)]
     job: Option<WinJobGuard>,
 }
@@ -37,20 +49,36 @@ impl XrayProcess {
         }
 
         let mut child = cmd.spawn().context("Failed to start Xray")?;
+        let pid = child.id();
 
         #[cfg(windows)]
-        let job = child.id().and_then(WinJobGuard::assign_pid);
+        let job = pid.and_then(WinJobGuard::assign_pid);
+
+        let stderr_tail: Arc<StdMutex<VecDeque<String>>> =
+            Arc::new(StdMutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
+        let tail_clone = Arc::clone(&stderr_tail);
 
         let stderr_task = child.stderr.take().map(|stderr| {
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
-                    let trimmed = line.trim();
-                    if trimmed.contains("Failed to start")
-                        || trimmed.contains("failed to parse")
-                        || trimmed.contains("address already in use")
+                    let Some(clean) = sanitize_xray_stderr_line(&line) else {
+                        continue;
+                    };
+                    if let Ok(mut guard) = tail_clone.lock() {
+                        if guard.len() >= MAX_STDERR_LINES {
+                            guard.pop_front();
+                        }
+                        guard.push_back(clean.clone());
+                    }
+                    let lower = clean.to_ascii_lowercase();
+                    if lower.contains("failed to start")
+                        || lower.contains("failed to parse")
+                        || lower.contains("address already in use")
+                        || lower.contains("panic")
+                        || lower.contains("fatal")
                     {
-                        warn!("Xray startup failed; check the configuration and port availability");
+                        warn!(detail = %clean, "Xray reported an error on stderr");
                     }
                 }
             })
@@ -58,19 +86,27 @@ impl XrayProcess {
 
         for _ in 0..60 {
             if let Some(status) = child.try_wait()? {
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 if let Some(t) = stderr_task {
                     t.abort();
                 }
-                return Err(anyhow!("xray exited prematurely with status: {}", status));
+                let code = format_exit_code(status);
+                let tail = snapshot_stderr_tail(&stderr_tail);
+                persist_stderr_tail(config_path, &code, &tail).await;
+                if let Some(reason) = classify_stderr_reason(&tail) {
+                    return Err(anyhow!("xray exited prematurely (code {code}, {reason})"));
+                }
+                return Err(anyhow!("xray exited prematurely (code {code})"));
             }
             if TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, ready_port))
                 .await
                 .is_ok()
             {
-                info!("xray pool ready (first local SOCKS5 port {})", ready_port);
+                info!(pid = pid.unwrap_or(0), ready_port, "xray pool ready");
                 return Ok(Self {
                     child,
                     stderr_task,
+                    stderr_tail,
                     #[cfg(windows)]
                     job,
                 });
@@ -83,7 +119,17 @@ impl XrayProcess {
         if let Some(t) = stderr_task {
             t.abort();
         }
+        let tail = snapshot_stderr_tail(&stderr_tail);
+        persist_stderr_tail(config_path, "startup-timeout", &tail).await;
         anyhow::bail!("Timed out waiting for Xray on local port {}", ready_port)
+    }
+
+    pub async fn wait_exit(&mut self) -> std::io::Result<ExitStatus> {
+        self.child.wait().await
+    }
+
+    pub fn stderr_tail(&self) -> Vec<String> {
+        snapshot_stderr_tail(&self.stderr_tail)
     }
 
     pub async fn shutdown(&mut self) {
@@ -101,6 +147,255 @@ impl XrayProcess {
             self.job.take();
         }
     }
+}
+
+pub async fn run_xray_supervisor(
+    mut proc: XrayProcess,
+    xray_exe: PathBuf,
+    config_path: PathBuf,
+    ready_port: u16,
+    rotator: Arc<NodeRotator>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut consecutive_failures: usize = 0;
+
+    loop {
+        let started_at = Instant::now();
+        let exit_res = tokio::select! {
+            _ = wait_until_shutdown(&mut shutdown) => {
+                proc.shutdown().await;
+                return;
+            }
+            res = proc.wait_exit() => res,
+        };
+
+        if *shutdown.borrow() {
+            proc.shutdown().await;
+            return;
+        }
+
+        rotator.set_xray_alive(false);
+
+        // Let stderr reader drain any final lines briefly before cleanup.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let tail = proc.stderr_tail();
+        proc.shutdown().await;
+
+        let code = match exit_res {
+            Ok(status) => format_exit_code(status),
+            Err(err) => {
+                warn!(error = %err, "Failed to read child xray.exe exit status");
+                "unknown".to_string()
+            }
+        };
+        persist_stderr_tail(&config_path, &code, &tail).await;
+
+        let reason = classify_stderr_reason(&tail);
+        error!(
+            exit_code = %code,
+            reason = reason.unwrap_or("none"),
+            stderr_lines = tail.len(),
+            "Child xray.exe exited unexpectedly"
+        );
+        if let Some(short_reason) = reason {
+            rotator.push_event(format!("XRAY Остановился (код {code}): {short_reason}"));
+        } else {
+            rotator.push_event(format!("XRAY Остановился (код {code})"));
+        }
+
+        consecutive_failures = next_crash_failure_count(consecutive_failures, started_at.elapsed());
+
+        loop {
+            if *shutdown.borrow() {
+                return;
+            }
+            if consecutive_failures >= MAX_CONSECUTIVE_RESTART_FAILURES {
+                error!(
+                    attempts = consecutive_failures,
+                    "Stopping child xray.exe auto-restart after repeated failures"
+                );
+                rotator.set_xray_alive(false);
+                rotator.push_event("XRAY Автоперезапуск остановлен");
+                wait_until_shutdown(&mut shutdown).await;
+                return;
+            }
+
+            let delay_secs = restart_backoff_secs(consecutive_failures);
+            info!(
+                attempt = consecutive_failures + 1,
+                delay_secs, "Scheduling child xray.exe restart"
+            );
+            tokio::select! {
+                _ = wait_until_shutdown(&mut shutdown) => return,
+                _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {}
+            }
+            if *shutdown.borrow() {
+                return;
+            }
+
+            match XrayProcess::spawn(&xray_exe, &config_path, ready_port).await {
+                Ok(new_proc) => {
+                    proc = new_proc;
+                    rotator.notify_xray_restarted().await;
+                    info!("Child xray.exe restarted successfully");
+                    break;
+                }
+                Err(err) => {
+                    consecutive_failures += 1;
+                    error!(
+                        attempt = consecutive_failures,
+                        max_attempts = MAX_CONSECUTIVE_RESTART_FAILURES,
+                        error = %err,
+                        "Failed to restart child xray.exe"
+                    );
+                    rotator.push_event(format!(
+                        "XRAY Ошибка перезапуска (попытка {consecutive_failures}/{MAX_CONSECUTIVE_RESTART_FAILURES})"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn next_crash_failure_count(current: usize, uptime: Duration) -> usize {
+    if uptime >= HEALTHY_UPTIME_RESET {
+        0
+    } else {
+        current.saturating_add(1)
+    }
+}
+
+fn restart_backoff_secs(consecutive_failures: usize) -> u64 {
+    RESTART_BACKOFF_SECS[consecutive_failures.min(RESTART_BACKOFF_SECS.len() - 1)]
+}
+
+async fn wait_until_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    loop {
+        if shutdown.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        if *shutdown.borrow() {
+            return;
+        }
+    }
+}
+
+fn snapshot_stderr_tail(buf: &StdMutex<VecDeque<String>>) -> Vec<String> {
+    buf.lock()
+        .map(|guard| guard.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn format_exit_code(status: ExitStatus) -> String {
+    match status.code() {
+        Some(code) if code < 0 => format!("0x{:08X}", code as u32),
+        Some(code) if code > 0xFFFF => format!("0x{:08X}", code as u32),
+        Some(code) => code.to_string(),
+        None => "unknown".to_string(),
+    }
+}
+
+fn classify_stderr_reason(tail: &[String]) -> Option<&'static str> {
+    for line in tail.iter().rev() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("address already in use") || lower.contains("bind:") {
+            return Some("port in use");
+        }
+        if lower.contains("failed to parse") || lower.contains("invalid config") {
+            return Some("config error");
+        }
+        if lower.contains("failed to start") {
+            return Some("startup failed");
+        }
+    }
+    None
+}
+
+fn sanitize_xray_stderr_line(raw: &str) -> Option<String> {
+    static RE_URL: OnceLock<Regex> = OnceLock::new();
+    static RE_WIN_PATH: OnceLock<Regex> = OnceLock::new();
+    static RE_UUID: OnceLock<Regex> = OnceLock::new();
+    static RE_IPV6: OnceLock<Regex> = OnceLock::new();
+    static RE_IPV4: OnceLock<Regex> = OnceLock::new();
+    static RE_DOMAIN: OnceLock<Regex> = OnceLock::new();
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let re_url = RE_URL
+        .get_or_init(|| Regex::new(r"(?i)\b[a-z][a-z0-9+.-]*://\S+").expect("url regex compiles"));
+    let re_win_path = RE_WIN_PATH.get_or_init(|| {
+        Regex::new(r#"(?i)(?:\\\\[?.]\\)?\b[a-z]:[\\/][^\s"'<>|]+"#).expect("path regex compiles")
+    });
+    let re_uuid = RE_UUID.get_or_init(|| {
+        Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+            .expect("uuid regex compiles")
+    });
+    let re_ipv6 = RE_IPV6.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\[[0-9a-f:]+\]|\b[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){3,7}\b|(?:[0-9a-f]{1,4})?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?)",
+        )
+        .expect("ipv6 regex compiles")
+    });
+    let re_ipv4 = RE_IPV4
+        .get_or_init(|| Regex::new(r"\b\d{1,3}(?:\.\d{1,3}){3}\b").expect("ipv4 regex compiles"));
+    let re_domain = RE_DOMAIN.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\b")
+            .expect("domain regex compiles")
+    });
+
+    let step1 = re_url.replace_all(trimmed, "[url]");
+    let step2 = re_win_path.replace_all(&step1, "[path]");
+    let step3 = re_uuid.replace_all(&step2, "[id]");
+    let step4 = re_ipv6.replace_all(&step3, "[ipv6]");
+    let step5 = re_ipv4.replace_all(&step4, "[ip]");
+    let step6 = re_domain.replace_all(&step5, |caps: &regex::Captures| {
+        let token = &caps[0];
+        let lower = token.to_ascii_lowercase();
+        if lower.ends_with(".json")
+            || lower.ends_with(".exe")
+            || lower.ends_with(".go")
+            || lower.ends_with(".dll")
+        {
+            token.to_string()
+        } else {
+            "[host]".to_string()
+        }
+    });
+
+    let mut clean: String = step6
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(MAX_STDERR_LINE_CHARS)
+        .collect();
+    clean = clean.trim().to_string();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+async fn persist_stderr_tail(config_path: &Path, exit_code: &str, tail: &[String]) {
+    let Some(parent) = config_path.parent() else {
+        return;
+    };
+    let log_path = parent.join("xray-stderr.log");
+    let mut content = format!("last_exit_code={exit_code}\n");
+    if tail.is_empty() {
+        content.push_str("(stderr empty)\n");
+    } else {
+        for line in tail {
+            content.push_str(line);
+            content.push('\n');
+        }
+    }
+    let _ = tokio::fs::write(&log_path, content).await;
 }
 
 impl Drop for XrayProcess {
@@ -234,5 +529,63 @@ impl Drop for WinJobGuard {
                 CloseHandle(self.0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_xray_stderr_redacts_ips_uuids_urls_ipv6_domains_and_paths() {
+        let raw = r"2026/12/30 08:29:04 [Warning] dial https://secret.example/sub 188.12.34.56 [2001:db8::42]:443 sni=edge.myvpn.net C:\Users\Alice\xray-pool.json 123e4567-e89b-12d3-a456-426614174000";
+        let clean = sanitize_xray_stderr_line(raw).expect("non-empty");
+        assert!(clean.contains("08:29:04"));
+        assert!(!clean.contains("secret.example"));
+        assert!(!clean.contains("188.12.34.56"));
+        assert!(!clean.contains("2001:db8"));
+        assert!(!clean.contains("edge.myvpn.net"));
+        assert!(!clean.contains("Alice"));
+        assert!(!clean.contains("123e4567-e89b"));
+        assert!(clean.contains("[url]"));
+        assert!(clean.contains("[ip]"));
+        assert!(clean.contains("[ipv6]"));
+        assert!(clean.contains("[host]"));
+        assert!(clean.contains("[path]"));
+        assert!(clean.contains("[id]"));
+    }
+
+    #[test]
+    fn crash_loop_increments_failures_and_resets_after_healthy_uptime() {
+        let mut failures = 0;
+        for expected in 1..=MAX_CONSECUTIVE_RESTART_FAILURES {
+            failures = next_crash_failure_count(failures, Duration::from_secs(2));
+            assert_eq!(failures, expected);
+        }
+        assert!(failures >= MAX_CONSECUTIVE_RESTART_FAILURES);
+        assert_eq!(restart_backoff_secs(0), 1);
+        assert_eq!(restart_backoff_secs(1), 2);
+        assert_eq!(restart_backoff_secs(10), 30);
+
+        // Staying alive >= 30s resets consecutive failure counter.
+        assert_eq!(next_crash_failure_count(failures, HEALTHY_UPTIME_RESET), 0);
+    }
+
+    #[test]
+    fn classify_stderr_reason_detects_known_startup_errors() {
+        assert_eq!(
+            classify_stderr_reason(&[
+                "listen tcp 127.0.0.1:42001: bind: address already in use".to_string()
+            ]),
+            Some("port in use")
+        );
+        assert_eq!(
+            classify_stderr_reason(&["infra/conf: failed to parse json".to_string()]),
+            Some("config error")
+        );
+        assert_eq!(
+            classify_stderr_reason(&["ordinary warning".to_string()]),
+            None
+        );
     }
 }

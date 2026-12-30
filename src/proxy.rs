@@ -4,7 +4,7 @@ use crate::cooldown::{
 use crate::prober::{mask_ip, LiveNode};
 use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -20,6 +20,7 @@ const MAX_EVENTS: usize = 40;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_FAILOVER_ATTEMPTS: usize = 3;
+const QUARANTINE_TTL: Duration = Duration::from_secs(45);
 
 #[derive(Clone, Debug, Serialize)]
 pub struct StatusSnapshot {
@@ -34,6 +35,7 @@ pub struct StatusSnapshot {
     pub uptime_secs: u64,
     pub rotating: bool,
     pub hooked: bool,
+    pub xray_alive: bool,
     /// Total active saved limits, including IPs that are not in the current probe pool.
     pub cooldown_nodes: usize,
     pub active_cooldown_remaining_secs: u64,
@@ -67,16 +69,70 @@ pub struct NodeView {
     pub cooldown_triggered_at: Option<u64>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ActiveToken {
+    pub ip: String,
+    pub ip_masked: String,
+    pub country: String,
+    pub generation: u64,
+}
+
+impl ActiveToken {
+    pub fn label(&self) -> String {
+        node_label(&self.country, &self.ip_masked)
+    }
+}
+
+fn normalize_country(country: &str) -> String {
+    let trimmed = country.trim();
+    if trimmed.len() == 2 && trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+        trimmed.to_ascii_uppercase()
+    } else {
+        String::new()
+    }
+}
+
+fn node_label(country: &str, ip_masked: &str) -> String {
+    let country = normalize_country(country);
+    if country.is_empty() {
+        ip_masked.to_string()
+    } else {
+        format!("{country} {ip_masked}")
+    }
+}
+
+fn first_octet(ip: &str) -> Option<u16> {
+    match ip.parse::<IpAddr>().ok()? {
+        IpAddr::V4(v4) => Some(u16::from(v4.octets()[0])),
+        IpAddr::V6(v6) => Some(v6.segments()[0]),
+    }
+}
+
 struct PoolInner {
     nodes: Vec<LiveNode>,
     active_idx: usize,
-    last_rotated: Option<Instant>,
+    /// Short-lived in-memory quarantine for ports that failed upstream connect.
+    /// Never persisted to `cooldowns.json`.
+    quarantined_until: HashMap<u16, Instant>,
+}
+
+impl PoolInner {
+    fn prune_quarantine(&mut self, now: Instant) {
+        self.quarantined_until.retain(|_, until| *until > now);
+    }
+
+    fn is_quarantined(&self, port: u16, now: Instant) -> bool {
+        self.quarantined_until
+            .get(&port)
+            .is_some_and(|until| *until > now)
+    }
 }
 
 pub struct NodeRotator {
     pool: RwLock<PoolInner>,
     active: Arc<RwLock<LiveNode>>,
     failover_lock: Mutex<()>,
+    switch_lock: Mutex<()>,
     rotation_tx: watch::Sender<bool>,
     rotation_rx: watch::Receiver<bool>,
     generation_seq: AtomicU64,
@@ -85,6 +141,7 @@ pub struct NodeRotator {
     rotations: AtomicU64,
     proxied_requests: AtomicU64,
     hooked: AtomicBool,
+    xray_alive: AtomicBool,
     last_host: RwLock<Option<String>>,
     events: StdMutex<VecDeque<String>>,
     cooldowns: Arc<CooldownBook>,
@@ -143,7 +200,7 @@ impl NodeRotator {
                             .iter()
                             .find(|node| node.ip == *ip)
                             .map(|node| node.country.clone())
-                            .unwrap_or_else(|| "??".to_string())
+                            .unwrap_or_default()
                     } else {
                         entry.country.clone()
                     };
@@ -153,7 +210,7 @@ impl NodeRotator {
             items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
             let list = items
                 .iter()
-                .map(|(_, country, masked)| format!("{country} {masked}"))
+                .map(|(_, country, masked)| node_label(country, masked))
                 .collect::<Vec<_>>()
                 .join(", ");
             Some(format!("Восстановлено лимитов: {} — {list}", items.len()))
@@ -164,10 +221,11 @@ impl NodeRotator {
             pool: RwLock::new(PoolInner {
                 nodes,
                 active_idx,
-                last_rotated: None,
+                quarantined_until: HashMap::new(),
             }),
             active: Arc::new(RwLock::new(first)),
             failover_lock: Mutex::new(()),
+            switch_lock: Mutex::new(()),
             rotation_tx,
             rotation_rx,
             generation_seq: AtomicU64::new(0),
@@ -176,6 +234,7 @@ impl NodeRotator {
             rotations: AtomicU64::new(0),
             proxied_requests: AtomicU64::new(0),
             hooked: AtomicBool::new(false),
+            xray_alive: AtomicBool::new(true),
             last_host: RwLock::new(None),
             events: StdMutex::new(VecDeque::with_capacity(MAX_EVENTS)),
             cooldowns,
@@ -199,9 +258,44 @@ impl NodeRotator {
         self.generation_rx.clone()
     }
 
+    pub fn current_generation(&self) -> u64 {
+        self.generation_seq.load(Ordering::Relaxed)
+    }
+
+    pub async fn active_token(&self) -> ActiveToken {
+        let _guard = self.switch_lock.lock().await;
+        let node = self.active.read().await.clone();
+        ActiveToken {
+            ip: node.ip,
+            ip_masked: node.ip_masked,
+            country: node.country,
+            generation: self.current_generation(),
+        }
+    }
+
     fn bump_generation(&self) {
         let next = self.generation_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = self.generation_tx.send(next);
+    }
+
+    pub fn set_xray_alive(&self, alive: bool) {
+        self.xray_alive.store(alive, Ordering::Relaxed);
+    }
+
+    pub async fn notify_xray_restarted(&self) {
+        self.pool.write().await.quarantined_until.clear();
+        self.set_xray_alive(true);
+        self.bump_generation();
+        self.push_event("XRAY Перезапущен");
+    }
+
+    pub async fn active_limited_ips(&self) -> HashSet<String> {
+        let now = unix_now();
+        self.cooldowns
+            .snapshot_active(now)
+            .await
+            .into_keys()
+            .collect()
     }
 
     pub fn set_hooked(&self, hooked: bool) {
@@ -248,7 +342,7 @@ impl NodeRotator {
                 NodeView {
                     index: i,
                     port: n.local_port,
-                    country: n.country.clone(),
+                    country: normalize_country(&n.country),
                     ip_masked: n.ip_masked.clone(),
                     latency_ms: n.latency_ms,
                     active: n.local_port == cur_port,
@@ -279,7 +373,7 @@ impl NodeRotator {
             let cooldowns = active_cd
                 .iter()
                 .map(|(ip, entry)| {
-                    let country = if entry.country.is_empty() {
+                    let raw_country = if entry.country.is_empty() {
                         pool.nodes
                             .iter()
                             .find(|node| node.ip == *ip)
@@ -288,6 +382,7 @@ impl NodeRotator {
                     } else {
                         entry.country.clone()
                     };
+                    let country = normalize_country(&raw_country);
                     CooldownView {
                         country,
                         ip_masked: mask_ip(ip),
@@ -315,7 +410,7 @@ impl NodeRotator {
             .map(|e| e.until_unix.saturating_sub(now))
             .unwrap_or(0);
         StatusSnapshot {
-            country: cur.country,
+            country: normalize_country(&cur.country),
             ip_masked: cur.ip_masked,
             latency_ms: cur.latency_ms,
             active_port: cur.local_port,
@@ -326,6 +421,7 @@ impl NodeRotator {
             uptime_secs: self.started_at.elapsed().as_secs(),
             rotating: *self.rotation_rx.borrow(),
             hooked: self.hooked.load(Ordering::Relaxed),
+            xray_alive: self.xray_alive.load(Ordering::Relaxed),
             cooldown_nodes: active_cd.len(),
             active_cooldown_remaining_secs,
             cooldown_triggered_at: active_entry
@@ -338,6 +434,7 @@ impl NodeRotator {
     }
 
     pub async fn select_by_port(&self, port: u16) -> Result<LiveNode> {
+        let _guard = self.switch_lock.lock().await;
         let _ = self.rotation_tx.send(true);
         let res = self.select_by_port_inner(port).await;
         let _ = self.rotation_tx.send(false);
@@ -355,7 +452,7 @@ impl NodeRotator {
             let prev_port = pool.nodes.get(pool.active_idx).map(|n| n.local_port);
             let next_node = pool.nodes[target_idx].clone();
             pool.active_idx = target_idx;
-            pool.last_rotated = Some(Instant::now());
+            pool.quarantined_until.remove(&port);
             (next_node, prev_port != Some(port))
         };
 
@@ -373,61 +470,111 @@ impl NodeRotator {
                 "Switched active proxy node"
             );
             self.push_event(format!(
-                "SELECT -> {} {} ({} ms, port {})",
-                next_node.country, next_node.ip_masked, next_node.latency_ms, next_node.local_port
+                "SELECT -> {} ({} ms, port {})",
+                node_label(&next_node.country, &next_node.ip_masked),
+                next_node.latency_ms,
+                next_node.local_port
             ));
         }
         Ok(next_node)
     }
 
     pub async fn rotate(&self, reason: &str) -> Result<LiveNode> {
+        let _guard = self.switch_lock.lock().await;
+        self.rotate_locked(reason, false).await
+    }
+
+    async fn rotate_for_limit(
+        &self,
+        reason: &str,
+        expected_generation: u64,
+    ) -> Result<Option<LiveNode>> {
+        let _guard = self.switch_lock.lock().await;
+        if self.current_generation() != expected_generation {
+            return Ok(None);
+        }
+        self.rotate_locked(reason, true).await.map(Some)
+    }
+
+    async fn rotate_locked(
+        &self,
+        reason: &str,
+        prefer_different_network: bool,
+    ) -> Result<LiveNode> {
         let _ = self.rotation_tx.send(true);
-        let res = self.rotate_inner(reason, None).await;
+        let res = self.rotate_inner(reason, prefer_different_network).await;
         let _ = self.rotation_tx.send(false);
         res
     }
 
-    async fn rotate_inner(&self, reason: &str, cooldown: Option<Duration>) -> Result<LiveNode> {
+    async fn rotate_inner(&self, reason: &str, prefer_different_network: bool) -> Result<LiveNode> {
         let now = unix_now();
+        let mono_now = Instant::now();
         let active_cd = self.cooldowns.snapshot_active(now).await;
         self.report_cooldown_error();
         let (next_node, exhausted_waited_secs) = {
             let mut pool = self.pool.write().await;
-            if let (Some(cd), Some(ts)) = (cooldown, pool.last_rotated) {
-                if ts.elapsed() < cd {
-                    anyhow::bail!(
-                        "Cooldown active ({}s remaining)",
-                        cd.saturating_sub(ts.elapsed()).as_secs()
-                    );
-                }
-            }
             if pool.nodes.is_empty() {
                 anyhow::bail!("No alive nodes available for rotation");
             }
+            pool.prune_quarantine(mono_now);
             let len = pool.nodes.len();
             let cur_idx = pool.active_idx.min(len - 1);
-            let cur_hash = pool.nodes[cur_idx].ip_hash;
+            let cur_node = pool.nodes[cur_idx].clone();
+            let cur_hash = cur_node.ip_hash;
             let on_cooldown =
                 |node: &LiveNode| active_cd.get(&node.ip).is_some_and(|e| e.until_unix > now);
 
-            // Prefer the fastest free node with a different external IP.
-            let free_diff = pool
-                .nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, node)| !on_cooldown(node) && node.ip_hash != cur_hash)
-                .min_by_key(|(index, node)| (node.latency_ms, *index))
-                .map(|(index, _)| index);
+            let best_free = |skip_quarantine: bool, filter: &dyn Fn(&LiveNode) -> bool| {
+                pool.nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, node)| !on_cooldown(node) && node.ip_hash != cur_hash)
+                    .filter(|(_, node)| {
+                        !skip_quarantine || !pool.is_quarantined(node.local_port, mono_now)
+                    })
+                    .filter(|(_, node)| filter(node))
+                    .min_by_key(|(index, node)| {
+                        let q_until = pool.quarantined_until.get(&node.local_port).copied();
+                        (q_until, node.latency_ms, *index)
+                    })
+                    .map(|(index, _)| index)
+            };
+            let cur_octet = first_octet(&cur_node.ip);
+            let pick_free = |skip_quarantine: bool| {
+                if prefer_different_network {
+                    // Different country first, then a different /8, then the fastest
+                    // remaining free node in the same country and subnet.
+                    best_free(skip_quarantine, &|node| node.country != cur_node.country)
+                        .or_else(|| {
+                            best_free(skip_quarantine, &|node| {
+                                node.country == cur_node.country
+                                    && first_octet(&node.ip) != cur_octet
+                            })
+                        })
+                        .or_else(|| best_free(skip_quarantine, &|_| true))
+                } else {
+                    best_free(skip_quarantine, &|_| true)
+                }
+            };
+            let has_other_ip = pool.nodes.iter().any(|node| node.ip_hash != cur_hash);
+            if !has_other_ip {
+                anyhow::bail!("Only 1 unique IP node is alive; cannot switch to a different IP");
+            }
+
+            let free_diff = pick_free(true).or_else(|| pick_free(false));
             let any_free = pool.nodes.iter().any(|node| !on_cooldown(node));
+            let allow_cooldown_fallback = !any_free || reason == "upstream-failover";
 
             let (target_idx, waited_secs) = if let Some(index) = free_diff {
                 (index, None)
-            } else if !any_free {
-                // Every live node is on cooldown: pick the one that recovers first.
+            } else if allow_cooldown_fallback {
+                // Every other live node is on cooldown: pick a different IP that recovers first.
                 let (index, until) = pool
                     .nodes
                     .iter()
                     .enumerate()
+                    .filter(|(_, node)| node.ip_hash != cur_hash)
                     .filter_map(|(index, node)| {
                         active_cd
                             .get(&node.ip)
@@ -436,17 +583,22 @@ impl NodeRotator {
                     })
                     .min_by_key(|(index, until)| {
                         let node = &pool.nodes[*index];
-                        (*until, node.ip_hash == cur_hash, node.latency_ms)
+                        (
+                            pool.is_quarantined(node.local_port, mono_now),
+                            *until,
+                            prefer_different_network && node.country == cur_node.country,
+                            prefer_different_network && first_octet(&node.ip) == cur_octet,
+                            node.latency_ms,
+                        )
                     })
-                    .ok_or_else(|| anyhow!("All alive nodes are on cooldown"))?;
+                    .ok_or_else(|| anyhow!("All other live nodes are unavailable"))?;
                 (index, Some(until.saturating_sub(now)))
             } else {
-                anyhow::bail!("Only 1 unique IP node is alive; cannot switch to a different IP");
+                anyhow::bail!("All other unique IP nodes are currently rate-limited");
             };
 
             let chosen = pool.nodes[target_idx].clone();
             pool.active_idx = target_idx;
-            pool.last_rotated = Some(Instant::now());
             (chosen, waited_secs)
         };
 
@@ -458,7 +610,7 @@ impl NodeRotator {
             );
             self.push_event(format!(
                 "WARN: Все живые ноды в лимите — выбрана {} (сброс через {})",
-                next_node.country,
+                node_label(&next_node.country, &next_node.ip_masked),
                 format_remaining(wait_secs)
             ));
         }
@@ -477,27 +629,12 @@ impl NodeRotator {
             "Rotated active proxy node"
         );
         self.push_event(format!(
-            "HOP ({reason}) -> {} {} ({} ms, port {})",
-            next_node.country, next_node.ip_masked, next_node.latency_ms, next_node.local_port
+            "ROTATE -> {} ({} ms)",
+            node_label(&next_node.country, &next_node.ip_masked),
+            next_node.latency_ms
         ));
 
         Ok(next_node)
-    }
-
-    pub async fn rotate_with_cooldown(&self, cooldown_secs: u64, reason: &str) -> Option<LiveNode> {
-        let _ = self.rotation_tx.send(true);
-        let res = self
-            .rotate_inner(reason, Some(Duration::from_secs(cooldown_secs)))
-            .await;
-        let _ = self.rotation_tx.send(false);
-
-        match res {
-            Ok(node) => Some(node),
-            Err(err) => {
-                debug!("Skipping rotation: {}", err);
-                None
-            }
-        }
     }
 
     async fn node_by_port(&self, port: u16) -> Option<LiveNode> {
@@ -513,28 +650,42 @@ impl NodeRotator {
     /// Marks the active node IP as rate-limited from a watcher log event and rotates.
     ///
     /// The cooldown is written and flushed to disk for the IP that was active when
-    /// the limit fired, before any rotation can change the active node.
-    pub async fn apply_log_limit(&self, reset: LimitReset, rotate_cooldown_secs: u64) {
+    /// the limit fired, before any rotation can change the active node. `token`
+    /// carries the watcher's snapshot generation so a manual hop that already
+    /// changed the active node prevents a second, redundant automatic rotation.
+    pub async fn apply_log_limit(&self, token: ActiveToken, reset: LimitReset) {
         let now = unix_now();
         let (until_unix, reason) = self.cooldown_policy.resolve(reset, now);
-        let cur = self.current().await;
         if self
             .cooldowns
-            .set(&cur.ip, now, until_unix, reason, &cur.country)
+            .set(&token.ip, now, until_unix, reason, &token.country)
             .await
             .is_err()
         {
             self.report_cooldown_error();
         }
         self.push_event(format!(
-            "Лимит: {} · сброс через {} ({})",
-            cur.country,
+            "LIMIT {} · сброс через {} ({})",
+            token.label(),
             format_remaining(until_unix.saturating_sub(now)),
             reason_label(reason)
         ));
-        let _ = self
-            .rotate_with_cooldown(rotate_cooldown_secs, "opencode-log-trigger")
-            .await;
+        match self
+            .rotate_for_limit("opencode-log-trigger", token.generation)
+            .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                self.push_event(format!(
+                    "SKIP Пропуск авторотации: активный IP уже сменён ({})",
+                    token.label()
+                ));
+            }
+            Err(err) => {
+                warn!("Limit rotation failed: {}", err);
+                self.push_event(format!("SKIP Пропуск авторотации: {}", err));
+            }
+        }
     }
 
     /// Manually puts a node on cooldown; without `secs` uses the configured default.
@@ -557,8 +708,8 @@ impl NodeRotator {
             self.report_cooldown_error();
         }
         self.push_event(format!(
-            "Лимит: {} · сброс через {} ({})",
-            node.country,
+            "LIMIT {} · сброс через {} ({})",
+            node_label(&node.country, &node.ip_masked),
             format_remaining(until_unix.saturating_sub(now)),
             reason_label(reason)
         ));
@@ -574,7 +725,10 @@ impl NodeRotator {
         let removed = self.cooldowns.clear_ip(&node.ip).await;
         self.report_cooldown_error();
         if removed {
-            self.push_event(format!("Лимит: {} снят", node.country));
+            self.push_event(format!(
+                "LIMIT {} снят",
+                node_label(&node.country, &node.ip_masked)
+            ));
         }
         Ok(removed)
     }
@@ -584,18 +738,24 @@ impl NodeRotator {
         let removed = self.cooldowns.clear_all().await;
         self.report_cooldown_error();
         if removed > 0 {
-            self.push_event(format!("Лимит: сброшены все ({removed})"));
+            self.push_event(format!("LIMIT сброшены все ({removed})"));
         }
         removed
     }
 
     pub async fn failover_from(&self, failed_port: u16) -> Option<LiveNode> {
         let _guard = self.failover_lock.lock().await;
+        {
+            let mut pool = self.pool.write().await;
+            pool.quarantined_until
+                .insert(failed_port, Instant::now() + QUARANTINE_TTL);
+        }
         let cur = self.active.read().await.clone();
         if cur.local_port != failed_port {
             return Some(cur);
         }
-        match self.rotate("upstream-failover").await {
+        let _switch = self.switch_lock.lock().await;
+        match self.rotate_locked("upstream-failover", true).await {
             Ok(node) => Some(node),
             Err(err) => {
                 warn!("Failover rotation failed: {}", err);
@@ -608,6 +768,7 @@ impl NodeRotator {
         if new_nodes.is_empty() {
             anyhow::bail!("Reprobe returned 0 alive nodes; keeping existing pool");
         }
+        let _guard = self.switch_lock.lock().await;
         let prev = self.active.read().await.clone();
         let now = unix_now();
         let active_cd = self.cooldowns.active_filtered(now);
@@ -626,9 +787,7 @@ impl NodeRotator {
             let mut pool = self.pool.write().await;
             pool.nodes = new_nodes;
             pool.active_idx = keep_idx;
-            if node_changed {
-                pool.last_rotated = Some(Instant::now());
-            }
+            pool.quarantined_until.clear();
         }
 
         *self.active.write().await = chosen.clone();
@@ -771,7 +930,7 @@ async fn handle_client(
                 .await;
             anyhow::bail!("Blocked proxy loop to local port {port}");
         }
-        let (mut upstream, used_node) = match connect_target(
+        let (upstream, used_node, gen_rx, start_gen) = match connect_target_fresh(
             &host,
             port,
             &rotator,
@@ -783,8 +942,8 @@ async fn handle_client(
             Ok(s) => s,
             Err(err) => {
                 let _ = client
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
                 return Err(err);
             }
         };
@@ -801,6 +960,22 @@ async fn handle_client(
         } else {
             debug!("CONNECT via DIRECT");
         }
+        // Final generation guard right before writing 200 Connection Established
+        // so a concurrent rotation during metadata recording cannot leave a stale tunnel.
+        let (mut upstream, gen_rx, start_gen) = if is_proxied && *gen_rx.borrow() != start_gen {
+            drop(upstream);
+            match connect_target_fresh(&host, port, &rotator, proxy_port, control_port).await {
+                Ok((stream, _, rx, gen)) => (stream, rx, gen),
+                Err(err) => {
+                    let _ = client
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    return Err(err);
+                }
+            }
+        } else {
+            (upstream, gen_rx, start_gen)
+        };
         let _ = upstream.set_nodelay(true);
         client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -808,7 +983,15 @@ async fn handle_client(
         if !leftover.is_empty() {
             upstream.write_all(&leftover).await?;
         }
-        tunnel_streams(&mut client, &mut upstream, is_proxied, &rotator, shutdown).await;
+        tunnel_streams(
+            &mut client,
+            &mut upstream,
+            is_proxied,
+            gen_rx,
+            start_gen,
+            shutdown,
+        )
+        .await;
         return Ok(());
     }
 
@@ -829,8 +1012,8 @@ async fn handle_client(
             .await;
         anyhow::bail!("Blocked proxy loop to local port {port}");
     }
-    let (mut upstream, used_node) =
-        match connect_target(&host, port, &rotator, proxy_port, control_port).await {
+    let (mut upstream, used_node, gen_rx, start_gen) =
+        match connect_target_fresh(&host, port, &rotator, proxy_port, control_port).await {
             Ok(s) => s,
             Err(err) => {
                 let _ = client
@@ -891,7 +1074,15 @@ async fn handle_client(
     if !leftover.is_empty() {
         upstream.write_all(&leftover).await?;
     }
-    tunnel_streams(&mut client, &mut upstream, is_proxied, &rotator, shutdown).await;
+    tunnel_streams(
+        &mut client,
+        &mut upstream,
+        is_proxied,
+        gen_rx,
+        start_gen,
+        shutdown,
+    )
+    .await;
     Ok(())
 }
 
@@ -899,7 +1090,8 @@ async fn tunnel_streams(
     client: &mut TcpStream,
     upstream: &mut TcpStream,
     is_proxied: bool,
-    rotator: &NodeRotator,
+    mut gen_rx: watch::Receiver<u64>,
+    start_gen: u64,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let wait_shutdown = async {
@@ -928,8 +1120,12 @@ async fn tunnel_streams(
     }
 
     // Close keep-alive tunnels on rotation so the client reconnects through the new node.
-    let mut gen_rx = rotator.subscribe_generation();
-    let start_gen = *gen_rx.borrow();
+    if *gen_rx.borrow() != start_gen {
+        debug!("Closing keep-alive tunnel due to IP rotation");
+        let _ = client.shutdown().await;
+        let _ = upstream.shutdown().await;
+        return;
+    }
     tokio::select! {
         _ = tokio::io::copy_bidirectional(client, upstream) => {}
         _ = wait_shutdown => {
@@ -938,11 +1134,11 @@ async fn tunnel_streams(
         }
         _ = async {
             loop {
-                if gen_rx.changed().await.is_err() {
-                    std::future::pending::<()>().await;
-                }
                 if *gen_rx.borrow() != start_gen {
                     break;
+                }
+                if gen_rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
                 }
             }
         } => {
@@ -953,38 +1149,94 @@ async fn tunnel_streams(
     }
 }
 
-async fn connect_target(
+#[derive(Debug, PartialEq, Eq)]
+enum AttemptGenCheck {
+    Fresh(u64),
+    RetryOnNewNode,
+    StaleExhausted,
+}
+
+fn verify_attempt_generation(
+    attempt_gen: u64,
+    current_gen: u64,
+    has_retries_left: bool,
+) -> AttemptGenCheck {
+    if current_gen == attempt_gen {
+        AttemptGenCheck::Fresh(attempt_gen)
+    } else if has_retries_left {
+        AttemptGenCheck::RetryOnNewNode
+    } else {
+        AttemptGenCheck::StaleExhausted
+    }
+}
+
+async fn connect_target_fresh(
     host: &str,
     port: u16,
     rotator: &NodeRotator,
     proxy_port: u16,
     control_port: u16,
-) -> Result<(TcpStream, Option<LiveNode>)> {
+) -> Result<(TcpStream, Option<LiveNode>, watch::Receiver<u64>, u64)> {
     if is_blocked_target(host, port, proxy_port, control_port) {
         anyhow::bail!("Blocked proxy loop to local port {port}");
     }
     if is_loopback_host(host) {
+        let gen_rx = rotator.subscribe_generation();
+        let start_gen = *gen_rx.borrow();
         let stream =
             tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect((host, port)))
                 .await
                 .context("Direct loopback connect timed out")??;
         let _ = stream.set_nodelay(true);
-        return Ok((stream, None));
+        return Ok((stream, None, gen_rx, start_gen));
     }
 
     let mut candidate = rotator.current().await;
     let mut last_err: Option<anyhow::Error> = None;
 
     for attempt in 0..MAX_FAILOVER_ATTEMPTS {
+        let gen_rx = rotator.subscribe_generation();
+        let attempt_gen = *gen_rx.borrow();
         match connect_via_socks5(candidate.local_port, host, port).await {
-            Ok(stream) => return Ok((stream, Some(candidate))),
+            Ok(stream) => {
+                let current_gen = *gen_rx.borrow();
+                match verify_attempt_generation(
+                    attempt_gen,
+                    current_gen,
+                    attempt + 1 < MAX_FAILOVER_ATTEMPTS,
+                ) {
+                    AttemptGenCheck::Fresh(gen) => {
+                        return Ok((stream, Some(candidate), gen_rx, gen));
+                    }
+                    AttemptGenCheck::RetryOnNewNode => {
+                        // A concurrent rotation happened before we answered the client;
+                        // switch cleanly to the new active node instead of sending 200
+                        // and immediately dropping the tunnel with ECONNRESET.
+                        drop(stream);
+                        candidate = rotator.current().await;
+                        continue;
+                    }
+                    AttemptGenCheck::StaleExhausted => {
+                        // Never stamp an old-node socket with the newer generation.
+                        drop(stream);
+                        anyhow::bail!("Active node rotated while establishing upstream connection");
+                    }
+                }
+            }
             Err(err) => {
+                let reason = classify_connect_error(&err);
                 warn!(
                     attempt = attempt + 1,
                     port = candidate.local_port,
                     country = %candidate.country,
-                    "Active SOCKS5 node connect failed; attempting automatic failover"
+                    ip = %candidate.ip_masked,
+                    reason = reason,
+                    "Active SOCKS5 node connect failed; quarantining and attempting failover"
                 );
+                rotator.push_event(format!(
+                    "ERR {}:{} — {}",
+                    candidate.ip_masked, candidate.local_port, reason
+                ));
                 last_err = Some(err);
                 match rotator.failover_from(candidate.local_port).await {
                     Some(next) if next.local_port != candidate.local_port => {
@@ -997,6 +1249,47 @@ async fn connect_target(
     }
 
     Err(last_err.unwrap_or_else(|| anyhow!("All SOCKS5 upstream attempts failed")))
+}
+
+fn classify_connect_error(err: &anyhow::Error) -> &'static str {
+    use std::io::ErrorKind;
+
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            match io_err.kind() {
+                ErrorKind::ConnectionRefused => return "connection refused",
+                ErrorKind::TimedOut => return "timed out",
+                ErrorKind::ConnectionReset => return "connection reset",
+                ErrorKind::ConnectionAborted => return "connection aborted",
+                ErrorKind::BrokenPipe => return "broken pipe",
+                ErrorKind::UnexpectedEof => return "unexpected eof",
+                ErrorKind::NotConnected => return "unreachable",
+                _ => {}
+            }
+        }
+        let lower = cause.to_string().to_ascii_lowercase();
+        if lower.contains("refused") {
+            return "connection refused";
+        }
+        if lower.contains("timed out") || lower.contains("timeout") {
+            return "timed out";
+        }
+        if lower.contains("reset") {
+            return "connection reset";
+        }
+        if lower.contains("aborted") {
+            return "connection aborted";
+        }
+        if lower.contains("unreachable") {
+            return "unreachable";
+        }
+    }
+    for cause in err.chain() {
+        if cause.to_string().to_ascii_lowercase().contains("socks") {
+            return "socks5 error";
+        }
+    }
+    "connect failed"
 }
 
 async fn connect_via_socks5(socks_port: u16, host: &str, port: u16) -> Result<TcpStream> {
@@ -1251,13 +1544,17 @@ mod tests {
     }
 
     fn make_node(port: u16, latency_ms: u64, suffix: u8) -> LiveNode {
+        make_node_with(port, latency_ms, suffix, "EE", &ip_for(suffix))
+    }
+
+    fn make_node_with(port: u16, latency_ms: u64, suffix: u8, country: &str, ip: &str) -> LiveNode {
         LiveNode {
             slot_index: usize::from(port - 42_000),
             local_port: port,
             latency_ms,
-            country: "EE".to_string(),
-            ip: ip_for(suffix),
-            ip_masked: format!("203.*.*.{suffix}"),
+            country: country.to_string(),
+            ip: ip.to_string(),
+            ip_masked: mask_ip(ip),
             ip_hash: u64::from(suffix),
         }
     }
@@ -1340,15 +1637,22 @@ mod tests {
     async fn log_limit_marks_active_ip_and_rotates() {
         let (rotator, _) = make_rotator(vec![make_node(42_001, 50, 1), make_node(42_002, 80, 2)]);
         let before = unix_now();
-        rotator.apply_log_limit(LimitReset::UtcMidnight, 0).await;
+        let token = rotator.active_token().await;
+        rotator
+            .apply_log_limit(token, LimitReset::UtcMidnight)
+            .await;
 
         let status = rotator.status().await;
         assert_eq!(status.active_port, 42_002);
         assert_eq!(status.cooldown_nodes, 1);
-        assert!(rotator
-            .recent_events()
+        let events = rotator.recent_events();
+        assert!(events
             .iter()
-            .any(|event| event.contains("Лимит: EE · сброс через") && event.contains("00:00 UTC")));
+            .any(|event| event.contains("LIMIT EE 203.*.*.1 · сброс через")
+                && event.contains("00:00 UTC")));
+        assert!(events
+            .iter()
+            .any(|event| event.contains("ROTATE -> EE 203.*.*.2 (80 ms)")));
         let nodes = rotator.nodes_snapshot().await;
         let cooled = nodes
             .iter()
@@ -1358,6 +1662,143 @@ mod tests {
             .cooldown_triggered_at
             .is_some_and(|triggered| triggered >= before));
         assert_eq!(cooled.cooldown_reason.as_deref(), Some("utc_midnight"));
+    }
+
+    #[tokio::test]
+    async fn consecutive_limits_on_new_ips_rotate_without_long_pause() {
+        let (rotator, _) = make_rotator(vec![
+            make_node_with(42_001, 50, 11, "EE", "203.0.113.11"),
+            make_node_with(42_002, 60, 12, "SE", "198.51.100.12"),
+            make_node_with(42_003, 70, 13, "DE", "192.0.2.13"),
+            make_node_with(42_004, 80, 14, "FI", "203.0.113.14"),
+        ]);
+
+        let first = rotator.active_token().await;
+        rotator
+            .apply_log_limit(first, LimitReset::UtcMidnight)
+            .await;
+        assert_eq!(rotator.current().await.local_port, 42_002);
+
+        let second = rotator.active_token().await;
+        rotator
+            .apply_log_limit(second, LimitReset::UtcMidnight)
+            .await;
+        assert_eq!(rotator.current().await.local_port, 42_003);
+
+        let status = rotator.status().await;
+        assert_eq!(status.rotations, 2);
+        assert_eq!(status.cooldown_nodes, 2);
+    }
+
+    #[tokio::test]
+    async fn duplicate_limit_after_switch_does_not_rotate_again() {
+        let (rotator, _) = make_rotator(vec![
+            make_node_with(42_001, 50, 21, "EE", "203.0.113.21"),
+            make_node_with(42_002, 60, 22, "SE", "198.51.100.22"),
+            make_node_with(42_003, 70, 23, "DE", "192.0.2.23"),
+        ]);
+
+        let token = rotator.active_token().await;
+        rotator
+            .apply_log_limit(token.clone(), LimitReset::UtcMidnight)
+            .await;
+        let after_first = rotator.current().await;
+        assert_eq!(rotator.status().await.rotations, 1);
+
+        rotator
+            .apply_log_limit(token, LimitReset::UtcMidnight)
+            .await;
+        assert_eq!(rotator.current().await.local_port, after_first.local_port);
+        assert_eq!(rotator.status().await.rotations, 1);
+        assert!(rotator
+            .recent_events()
+            .iter()
+            .any(|event| event.contains("SKIP Пропуск авторотации: активный IP уже сменён")));
+    }
+
+    #[tokio::test]
+    async fn limit_rotation_prefers_free_node_from_another_country() {
+        let (rotator, _) = make_rotator(vec![
+            make_node_with(42_001, 20, 31, "EE", "203.0.113.31"),
+            make_node_with(42_002, 25, 32, "EE", "203.0.113.32"),
+            make_node_with(42_003, 90, 33, "SE", "198.51.100.33"),
+        ]);
+
+        let token = rotator.active_token().await;
+        assert_eq!(token.country, "EE");
+        rotator
+            .apply_log_limit(token, LimitReset::UtcMidnight)
+            .await;
+
+        let active = rotator.current().await;
+        assert_eq!(active.local_port, 42_003);
+        assert_eq!(active.country, "SE");
+    }
+
+    #[tokio::test]
+    async fn limit_rotation_prefers_different_first_octet_when_country_matches() {
+        let (rotator, _) = make_rotator(vec![
+            make_node_with(42_001, 20, 41, "EE", "203.0.113.41"),
+            make_node_with(42_002, 25, 42, "EE", "203.0.113.42"),
+            make_node_with(42_003, 90, 43, "EE", "198.51.100.43"),
+        ]);
+
+        let token = rotator.active_token().await;
+        rotator
+            .apply_log_limit(token, LimitReset::UtcMidnight)
+            .await;
+
+        assert_eq!(rotator.current().await.local_port, 42_003);
+    }
+
+    #[tokio::test]
+    async fn restored_limit_without_country_has_no_question_marks() {
+        let cooldowns = CooldownBook::in_memory();
+        let now = unix_now();
+        cooldowns
+            .set("5.83.137.29", now, now + 3600, "utc_midnight", "")
+            .await
+            .unwrap();
+        let policy = CooldownPolicy::new("utc_midnight", 21_600).unwrap();
+        let rotator = NodeRotator::new(
+            vec![make_node(42_001, 50, 1), make_node(42_002, 80, 2)],
+            cooldowns,
+            policy,
+        )
+        .unwrap();
+
+        let events = rotator.recent_events();
+        assert!(events.iter().any(|event| {
+            event.contains("Восстановлено лимитов: 1")
+                && event.contains("5.*.*.29")
+                && !event.contains("??")
+        }));
+    }
+
+    #[tokio::test]
+    async fn node_switch_notifies_open_tunnels() {
+        let (rotator, _) = make_rotator(vec![
+            make_node(42_001, 50, 1),
+            make_node(42_002, 80, 2),
+            make_node(42_003, 120, 3),
+        ]);
+        let mut gen_rx = rotator.subscribe_generation();
+        let initial = *gen_rx.borrow();
+        rotator.rotate("test-hop").await.unwrap();
+        gen_rx.changed().await.unwrap();
+        let after_rotate = *gen_rx.borrow();
+        assert!(after_rotate > initial);
+
+        let target = rotator
+            .nodes_snapshot()
+            .await
+            .into_iter()
+            .find(|node| !node.active)
+            .unwrap()
+            .port;
+        rotator.select_by_port(target).await.unwrap();
+        gen_rx.changed().await.unwrap();
+        assert!(*gen_rx.borrow() > after_rotate);
     }
 
     fn temp_cooldown_path(tag: &str) -> PathBuf {
@@ -1461,5 +1902,148 @@ mod tests {
         assert_eq!(status.active_cooldown_until, Some(now + 300));
         assert!(status.active_cooldown_remaining_secs > 0);
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn failover_quarantines_in_memory_prefers_other_country_and_skips_cooldowns() {
+        let (rotator, cooldowns) = make_rotator(vec![
+            make_node_with(42_057, 65, 1, "EE", "188.0.0.36"),
+            make_node_with(42_058, 65, 2, "EE", "5.0.0.29"),
+            make_node_with(42_055, 68, 3, "EE", "188.0.0.22"),
+            make_node_with(42_010, 90, 4, "SE", "198.51.100.10"),
+            make_node_with(42_011, 95, 5, "DE", "192.0.2.11"),
+        ]);
+
+        // Initial active node is fastest EE:42057.
+        assert_eq!(rotator.current().await.local_port, 42_057);
+
+        // First failover should NOT pick another EE node — it prefers another country (SE:42010)
+        // and puts 42057 in memory quarantine only (0 entries in cooldowns.json).
+        let next1 = rotator.failover_from(42_057).await.expect("first failover");
+        assert_eq!(next1.local_port, 42_010);
+        assert_eq!(next1.country, "SE");
+        assert!(cooldowns.snapshot_active(unix_now()).await.is_empty());
+
+        // Second failover from SE:42010 should skip quarantined 42057 and pick another country.
+        let next2 = rotator
+            .failover_from(42_010)
+            .await
+            .expect("second failover");
+        assert_ne!(next2.local_port, 42_057);
+        assert_ne!(next2.local_port, 42_010);
+        assert_ne!(next2.country, "SE");
+        assert!(cooldowns.snapshot_active(unix_now()).await.is_empty());
+
+        // Even a manual hop after failover skips quarantined 42057 while quarantine is active.
+        let next3 = rotator.rotate("manual-hop").await.expect("manual hop");
+        assert_ne!(next3.local_port, 42_057);
+        assert_ne!(next3.local_port, 42_010);
+
+        // Xray restart clears in-memory quarantine and emits event.
+        rotator.notify_xray_restarted().await;
+        assert!(rotator
+            .recent_events()
+            .iter()
+            .any(|e| e.contains("XRAY Перезапущен")));
+        let after_restart = rotator
+            .rotate("after-restart")
+            .await
+            .expect("rotate after restart");
+        assert_eq!(after_restart.local_port, 42_057);
+    }
+
+    #[test]
+    fn classify_connect_error_produces_safe_short_reason() {
+        let refused: anyhow::Error = std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused by 127.0.0.1:42057",
+        )
+        .into();
+        assert_eq!(classify_connect_error(&refused), "connection refused");
+
+        let timeout = anyhow!("SOCKS5 upstream connect timed out");
+        assert_eq!(classify_connect_error(&timeout), "timed out");
+
+        let socks = anyhow!("SOCKS5 handshake rejected");
+        assert_eq!(classify_connect_error(&socks), "socks5 error");
+    }
+
+    #[tokio::test]
+    async fn failover_generation_bump_does_not_trip_fresh_attempt_snapshot() {
+        let (rotator, _) = make_rotator(vec![
+            make_node_with(42_001, 50, 1, "EE", "203.0.113.1"),
+            make_node_with(42_002, 80, 2, "SE", "198.51.100.2"),
+        ]);
+
+        // Attempt 0 fails and triggers failover, bumping generation 0 -> 1.
+        let gen_before = rotator.current_generation();
+        let next = rotator.failover_from(42_001).await.unwrap();
+        assert_eq!(next.local_port, 42_002);
+        assert_eq!(rotator.current_generation(), gen_before + 1);
+
+        // Attempt 1 snapshots generation AFTER failover: tunnel_streams sees no mismatch.
+        let gen_rx = rotator.subscribe_generation();
+        let attempt_gen = *gen_rx.borrow();
+        assert_eq!(*gen_rx.borrow(), attempt_gen);
+    }
+
+    #[tokio::test]
+    async fn failover_falls_back_to_soonest_limited_node_and_refuses_single_ip_fake_rotate() {
+        let (rotator, cooldowns) = make_rotator(vec![
+            make_node_with(42_001, 50, 1, "EE", "203.0.113.1"),
+            make_node_with(42_002, 70, 2, "SE", "198.51.100.2"),
+            make_node_with(42_003, 90, 3, "DE", "192.0.2.3"),
+        ]);
+        let now = unix_now();
+        // Active node 42001 is free, while ALL other nodes are on cooldown.
+        cooldowns
+            .set("198.51.100.2", now, now + 900, "manual", "SE")
+            .await
+            .unwrap();
+        cooldowns
+            .set("192.0.2.3", now, now + 240, "manual", "DE")
+            .await
+            .unwrap();
+
+        // Failover from 42001 must switch to 42003 (soonest cooldown reset) instead of failing.
+        let next = rotator
+            .failover_from(42_001)
+            .await
+            .expect("failover switches to soonest-resetting limited node");
+        assert_eq!(next.local_port, 42_003);
+        assert_eq!(next.country, "DE");
+
+        // With only 1 unique IP (even on cooldown), rotation must NOT fake-rotate onto itself.
+        let (single, single_cd) =
+            make_rotator(vec![make_node_with(42_010, 40, 10, "FI", "203.0.113.10")]);
+        single_cd
+            .set("203.0.113.10", now, now + 300, "manual", "FI")
+            .await
+            .unwrap();
+        let gen_before = single.current_generation();
+        assert!(single.rotate("test-hop").await.is_err());
+        assert!(single.failover_from(42_010).await.is_none());
+        assert_eq!(single.status().await.rotations, 0);
+        assert_eq!(single.current_generation(), gen_before);
+    }
+
+    #[test]
+    fn verify_attempt_generation_never_stamps_stale_socket_on_last_attempt() {
+        assert_eq!(
+            verify_attempt_generation(5, 5, true),
+            AttemptGenCheck::Fresh(5)
+        );
+        assert_eq!(
+            verify_attempt_generation(5, 5, false),
+            AttemptGenCheck::Fresh(5)
+        );
+        assert_eq!(
+            verify_attempt_generation(5, 6, true),
+            AttemptGenCheck::RetryOnNewNode
+        );
+        assert_eq!(
+            verify_attempt_generation(5, 6, false),
+            AttemptGenCheck::StaleExhausted
+        );
     }
 }

@@ -311,8 +311,8 @@ fn show_window(window: &Window) {
     window.set_focus();
 }
 
-/// Ask an already running ExitLane to show its window. Returns true when the
-/// local control port is already owned by a running instance.
+/// Ask an already running ExitLane to show its window. Returns true only when
+/// the local control port responds with ExitLane's `200 OK` / `{"ok": true}` payload.
 fn notify_existing_instance(port: u16) -> bool {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else {
@@ -323,11 +323,41 @@ fn notify_existing_instance(port: u16) -> bool {
     let request = format!(
         "POST /show HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
-    if stream.write_all(request.as_bytes()).is_ok() {
-        let mut buf = [0u8; 64];
-        let _ = stream.read(&mut buf);
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
     }
-    true
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    while buf.len() < 4096 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    is_valid_show_response(&raw)
+}
+
+fn is_valid_show_response(raw: &str) -> bool {
+    let Some((head, body)) = raw.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let Some(status_line) = head.lines().next() else {
+        return false;
+    };
+    let is_200 = status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200");
+    if !is_200 {
+        return false;
+    }
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return false;
+    };
+    json.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
+        && json
+            .get("window")
+            .and_then(serde_json::Value::as_bool)
+            .is_some()
 }
 
 fn post_control(port: u16, path: &str) -> Result<String> {
@@ -408,4 +438,26 @@ fn show_error(message: &str) {
 #[cfg(not(windows))]
 fn show_error(message: &str) {
     eprintln!("{message}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_exitlane_show_response_strictly() {
+        let valid = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"window\":true}";
+        assert!(is_valid_show_response(valid));
+
+        let wrong_status = "HTTP/1.1 404 Not Found\r\n\r\n{\"ok\":true,\"window\":true}";
+        assert!(!is_valid_show_response(wrong_status));
+
+        let foreign_service = "HTTP/1.1 200 OK\r\n\r\n<html>Other app</html>";
+        assert!(!is_valid_show_response(foreign_service));
+
+        let missing_window = "HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}";
+        assert!(!is_valid_show_response(missing_window));
+
+        assert!(!is_valid_show_response(""));
+    }
 }
