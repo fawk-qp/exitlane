@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{default_user_agent, Config, SubscriptionEntry};
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use serde_json::{json, Map, Value};
@@ -6,12 +6,25 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::time::Duration;
+use tracing::warn;
 use url::Url;
 
-#[derive(Copy, Clone, Debug)]
+const MAX_PROFILE_TITLE_CHARS: usize = 64;
+
+#[derive(Clone, Debug)]
 pub struct PoolSlot {
     pub index: usize,
     pub local_port: u16,
+    pub subscription_id: String,
+    pub subscription_name: String,
+    pub max_latency_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct SubscriptionFetchMeta {
+    pub id: String,
+    pub total_nodes: usize,
+    pub last_error: Option<String>,
 }
 
 pub struct FetchReport {
@@ -21,97 +34,273 @@ pub struct FetchReport {
     pub pool_size: usize,
     pub slots: Vec<PoolSlot>,
     pub pool_config_path: PathBuf,
+    pub subscription_meta: Vec<SubscriptionFetchMeta>,
+}
+
+pub struct ValidatedSubscription {
+    pub detected_title: Option<String>,
+    pub total_nodes: usize,
+}
+
+struct LoadedSubscription {
+    entry: SubscriptionEntry,
+    format: String,
+    detected_title: Option<String>,
+    total_parsed: usize,
+    unique_outbounds: Vec<Value>,
+}
+
+pub fn is_manual_source(source: &str) -> bool {
+    let trimmed = source.trim();
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("inline://")
+        || lower.starts_with("vless://")
+        || lower.starts_with("vmess://")
+        || lower.starts_with("trojan://")
+        || lower.starts_with("ss://")
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+}
+
+pub fn mask_subscription_url(source: &str) -> String {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return "***".to_string();
+    }
+    if is_manual_source(trimmed) {
+        return "manual".to_string();
+    }
+    if let Ok(parsed) = Url::parse(trimmed) {
+        if matches!(parsed.scheme(), "http" | "https") {
+            if let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) {
+                return format!("{host}/***");
+            }
+        }
+    }
+    "***".to_string()
+}
+
+pub fn default_subscription_name(source: &str, fallback_index: usize) -> String {
+    let trimmed = source.trim();
+    if is_manual_source(trimmed) {
+        return format!("Manual #{fallback_index}");
+    }
+    if let Ok(parsed) = Url::parse(trimmed) {
+        if matches!(parsed.scheme(), "http" | "https") {
+            if let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) {
+                return host.to_string();
+            }
+        }
+    }
+    format!("Subscription #{fallback_index}")
+}
+
+pub fn parse_profile_title(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let decoded = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("base64:") {
+        decode_base64_flexible(trimmed[7..].trim()).ok()?
+    } else {
+        trimmed.to_string()
+    };
+    let clean: String = decoded
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_PROFILE_TITLE_CHARS)
+        .collect();
+    let clean = clean.trim().to_string();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+/// Fairly divides `max_nodes` slots across subscriptions using equal-quota
+/// water-filling with deterministic round-robin remainder redistribution.
+/// Each subscription's effective capacity is capped by its optional individual
+/// `max_nodes` limit (`caps[i]`), redistributing any unused slots to the rest.
+pub fn allocate_slots_fairly(
+    counts: &[usize],
+    caps: &[Option<usize>],
+    max_nodes: usize,
+) -> Vec<usize> {
+    let effective: Vec<usize> = counts
+        .iter()
+        .enumerate()
+        .map(|(i, &count)| match caps.get(i).copied().flatten() {
+            Some(cap) => count.min(cap),
+            None => count,
+        })
+        .collect();
+    let mut allocated = vec![0usize; effective.len()];
+    let mut remaining = max_nodes;
+
+    while remaining > 0 {
+        let active: Vec<usize> = effective
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &cap)| (allocated[i] < cap).then_some(i))
+            .collect();
+        if active.is_empty() {
+            break;
+        }
+        let share = remaining / active.len();
+        if share == 0 {
+            for idx in active.into_iter().take(remaining) {
+                allocated[idx] += 1;
+            }
+            break;
+        }
+        let mut granted_any = false;
+        for idx in active {
+            let need = effective[idx] - allocated[idx];
+            let grant = need.min(share);
+            if grant > 0 {
+                allocated[idx] += grant;
+                remaining -= grant;
+                granted_any = true;
+            }
+        }
+        if !granted_any {
+            break;
+        }
+    }
+
+    allocated
+}
+
+pub async fn validate_subscription_source(
+    cfg: &Config,
+    raw_source: &str,
+    user_agent: Option<&str>,
+) -> Result<ValidatedSubscription> {
+    let entry = SubscriptionEntry {
+        id: "validate".to_string(),
+        name: "validate".to_string(),
+        url: raw_source.trim().to_string(),
+        enabled: true,
+        user_agent: user_agent
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        max_latency_ms: None,
+        max_nodes: None,
+    };
+    let client = build_http_client()?;
+    let hwid = cfg.resolve_hwid().await;
+    let loaded = load_single_subscription(&client, &entry, hwid.as_deref()).await?;
+    Ok(ValidatedSubscription {
+        detected_title: loaded.detected_title,
+        total_nodes: loaded.unique_outbounds.len(),
+    })
 }
 
 pub async fn fetch_and_build_pool(cfg: &Config) -> Result<FetchReport> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .context("Failed to create HTTP client for subscription fetch")?;
-
-    let mut req = client
-        .get(&cfg.subscription_url)
-        .header("User-Agent", &cfg.subscription_user_agent)
-        .header("x-device-os", "Windows")
-        .header("x-ver-os", "11")
-        .header("x-device-model", "Windows PC");
-
-    // Some subscription providers bind downloads to the x-hwid header.
-    if let Some(hwid) = cfg.resolve_hwid().await {
-        req = req.header("x-hwid", hwid);
+    let enabled = cfg.enabled_subscriptions();
+    if enabled.is_empty() {
+        anyhow::bail!("No enabled subscriptions configured");
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| anyhow!("Subscription HTTP request failed: {}", e.without_url()))?;
+    let client = build_http_client()?;
+    let hwid = cfg.resolve_hwid().await;
 
-    let status = resp.status();
-    if !status.is_success() {
-        anyhow::bail!("Subscription endpoint returned HTTP {}", status.as_u16());
-    }
+    let mut loaded_list: Vec<LoadedSubscription> = Vec::new();
+    let mut subscription_meta: Vec<SubscriptionFetchMeta> = Vec::with_capacity(enabled.len());
 
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| anyhow!("Failed to read subscription body: {}", e.without_url()))?;
-
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("Subscription response body is empty");
-    }
-    if trimmed.starts_with("happ://crypt") {
-        anyhow::bail!("Subscription returned encrypted happ://crypt format");
-    }
-
-    let (format, raw_outbounds) = if trimmed.starts_with('[') || trimmed.starts_with('{') {
-        let obs = parse_json_outbounds(trimmed)?;
-        ("json-xray".to_string(), obs)
-    } else {
-        let (fmt, obs) = parse_uri_subscription(trimmed)?;
-        (fmt, obs)
-    };
-
-    let total_parsed = raw_outbounds.len();
-    if total_parsed == 0 {
-        anyhow::bail!("No usable proxy outbounds found in subscription ({format})");
-    }
-
-    let mut seen = HashSet::new();
-    let mut unique = Vec::with_capacity(total_parsed);
-    for ob in raw_outbounds {
-        let fp = outbound_fingerprint(&ob);
-        if seen.insert(fp) {
-            unique.push(ob);
+    for entry in enabled {
+        match load_single_subscription(&client, &entry, hwid.as_deref()).await {
+            Ok(loaded) => {
+                subscription_meta.push(SubscriptionFetchMeta {
+                    id: entry.id.clone(),
+                    total_nodes: loaded.unique_outbounds.len(),
+                    last_error: None,
+                });
+                loaded_list.push(loaded);
+            }
+            Err(err) => {
+                let msg = sanitize_fetch_error(&err.to_string());
+                warn!(
+                    subscription_id = %entry.id,
+                    subscription_name = %entry.name,
+                    error = %msg,
+                    "Failed to load subscription; skipping"
+                );
+                subscription_meta.push(SubscriptionFetchMeta {
+                    id: entry.id.clone(),
+                    total_nodes: 0,
+                    last_error: Some(msg),
+                });
+            }
         }
     }
-    let unique_candidates = unique.len();
 
-    // Providers often group endpoints by country.
-    let selected = if unique.len() <= cfg.max_nodes {
-        unique
-    } else {
-        let mut sampled = Vec::with_capacity(cfg.max_nodes);
-        let n = unique.len();
-        let k = cfg.max_nodes;
-        for i in 0..k {
-            let idx = (i * n) / k;
-            sampled.push(unique[idx].clone());
+    if loaded_list.is_empty() {
+        let first_err = subscription_meta
+            .iter()
+            .find_map(|m| m.last_error.clone())
+            .unwrap_or_else(|| "All enabled subscriptions failed to load".to_string());
+        anyhow::bail!("{first_err}");
+    }
+
+    let total_parsed: usize = loaded_list.iter().map(|l| l.total_parsed).sum();
+    let counts: Vec<usize> = loaded_list
+        .iter()
+        .map(|l| l.unique_outbounds.len())
+        .collect();
+    let caps: Vec<Option<usize>> = loaded_list.iter().map(|l| l.entry.max_nodes).collect();
+    let unique_candidates: usize = counts.iter().sum();
+    let quotas = allocate_slots_fairly(&counts, &caps, cfg.max_nodes);
+
+    let mut selected_with_meta: Vec<(Value, String, String, u64)> =
+        Vec::with_capacity(cfg.max_nodes);
+    let mut formats: Vec<String> = Vec::new();
+
+    for (loaded, quota) in loaded_list.into_iter().zip(quotas) {
+        if !formats.contains(&loaded.format) {
+            formats.push(loaded.format);
         }
-        sampled
-    };
+        if quota == 0 {
+            continue;
+        }
+        let sampled = sample_evenly(&loaded.unique_outbounds, quota);
+        let sub_max_latency = loaded.entry.max_latency_ms.unwrap_or(cfg.max_latency_ms);
+        let display_name = loaded
+            .detected_title
+            .filter(|_| loaded.entry.name.trim().is_empty())
+            .unwrap_or_else(|| loaded.entry.name.clone());
+        for ob in sampled {
+            selected_with_meta.push((
+                ob,
+                loaded.entry.id.clone(),
+                display_name.clone(),
+                sub_max_latency,
+            ));
+        }
+    }
+
+    if selected_with_meta.is_empty() {
+        anyhow::bail!("No usable proxy outbounds found across enabled subscriptions");
+    }
 
     tokio::fs::create_dir_all(&cfg.runtime_dir)
         .await
         .context("Failed to create runtime_dir")?;
 
-    let mut inbounds = Vec::with_capacity(selected.len());
-    let mut outbounds = Vec::with_capacity(selected.len());
-    let mut rules = Vec::with_capacity(selected.len());
-    let mut slots = Vec::with_capacity(selected.len());
+    let mut inbounds = Vec::with_capacity(selected_with_meta.len());
+    let mut outbounds = Vec::with_capacity(selected_with_meta.len());
+    let mut rules = Vec::with_capacity(selected_with_meta.len());
+    let mut slots = Vec::with_capacity(selected_with_meta.len());
 
-    for (i, mut ob) in selected.into_iter().enumerate() {
+    for (i, (mut ob, sub_id, sub_name, sub_max_latency)) in
+        selected_with_meta.into_iter().enumerate()
+    {
         let local_port = cfg
             .pool_base_port
             .checked_add(i as u16)
@@ -141,6 +330,9 @@ pub async fn fetch_and_build_pool(cfg: &Config) -> Result<FetchReport> {
         slots.push(PoolSlot {
             index: i,
             local_port,
+            subscription_id: sub_id,
+            subscription_name: sub_name,
+            max_latency_ms: sub_max_latency,
         });
     }
 
@@ -171,13 +363,223 @@ pub async fn fetch_and_build_pool(cfg: &Config) -> Result<FetchReport> {
 
     let pool_size = slots.len();
     Ok(FetchReport {
-        format,
+        format: formats.join("+"),
         total_parsed,
         unique_candidates,
         pool_size,
         slots,
         pool_config_path,
+        subscription_meta,
     })
+}
+
+fn build_http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .context("Failed to create HTTP client for subscription fetch")
+}
+
+fn sample_evenly(unique: &[Value], quota: usize) -> Vec<Value> {
+    if unique.len() <= quota {
+        return unique.to_vec();
+    }
+    let mut sampled = Vec::with_capacity(quota);
+    let n = unique.len();
+    for i in 0..quota {
+        let idx = (i * n) / quota;
+        sampled.push(unique[idx].clone());
+    }
+    sampled
+}
+
+fn dedup_outbounds(raw_outbounds: Vec<Value>) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    let mut unique = Vec::with_capacity(raw_outbounds.len());
+    for ob in raw_outbounds {
+        let fp = outbound_fingerprint(&ob);
+        if seen.insert(fp) {
+            unique.push(ob);
+        }
+    }
+    unique
+}
+
+async fn load_single_subscription(
+    client: &reqwest::Client,
+    entry: &SubscriptionEntry,
+    hwid: Option<&str>,
+) -> Result<LoadedSubscription> {
+    let raw_source = entry.url.trim();
+    if raw_source.is_empty() {
+        anyhow::bail!("Subscription source is empty");
+    }
+
+    if is_manual_source(raw_source) {
+        let payload = raw_source
+            .strip_prefix("inline://")
+            .or_else(|| raw_source.strip_prefix("INLINE://"))
+            .unwrap_or(raw_source)
+            .trim();
+        let (format, raw_outbounds) = parse_subscription_body(payload)?;
+        let total_parsed = raw_outbounds.len();
+        if total_parsed == 0 {
+            anyhow::bail!("No usable proxy outbounds found in manual subscription");
+        }
+        let unique_outbounds = dedup_outbounds(raw_outbounds);
+        return Ok(LoadedSubscription {
+            entry: entry.clone(),
+            format,
+            detected_title: None,
+            total_parsed,
+            unique_outbounds,
+        });
+    }
+
+    let parsed = Url::parse(raw_source).map_err(|_| {
+        anyhow!("Invalid subscription URL (expected http://, https://, or node URI)")
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!("Unsupported subscription URL scheme");
+    }
+
+    let std_ua = default_user_agent();
+    let mut attempts: Vec<(&str, bool)> = Vec::new();
+    if let Some(custom) = entry
+        .user_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        attempts.push((custom, true));
+        if !custom.eq_ignore_ascii_case("v2rayN/7.0") {
+            attempts.push(("v2rayN/7.0", false));
+        }
+    } else {
+        attempts.push(("Happ/4.8.17", true));
+        attempts.push(("v2rayN/7.0", false));
+        attempts.push((&std_ua, false));
+    }
+
+    let mut last_err: Option<anyhow::Error> = None;
+    for (ua, send_device_headers) in attempts {
+        match fetch_http_once(client, raw_source, ua, send_device_headers, hwid).await {
+            Ok((title, body)) => match parse_subscription_body(&body) {
+                Ok((format, raw_outbounds)) if !raw_outbounds.is_empty() => {
+                    let total_parsed = raw_outbounds.len();
+                    let unique_outbounds = dedup_outbounds(raw_outbounds);
+                    return Ok(LoadedSubscription {
+                        entry: entry.clone(),
+                        format,
+                        detected_title: title,
+                        total_parsed,
+                        unique_outbounds,
+                    });
+                }
+                Ok((format, _)) => {
+                    last_err = Some(anyhow!(
+                        "No usable proxy outbounds found in subscription ({format})"
+                    ));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            },
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow!("Failed to download subscription")))
+}
+
+async fn fetch_http_once(
+    client: &reqwest::Client,
+    url: &str,
+    user_agent: &str,
+    send_device_headers: bool,
+    hwid: Option<&str>,
+) -> Result<(Option<String>, String)> {
+    let mut req = client.get(url).header("User-Agent", user_agent);
+    if send_device_headers {
+        req = req
+            .header("x-device-os", "Windows")
+            .header("x-ver-os", "11")
+            .header("x-device-model", "Windows PC");
+        if let Some(id) = hwid {
+            req = req.header("x-hwid", id);
+        }
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| anyhow!("Subscription HTTP request failed: {}", e.without_url()))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        anyhow::bail!("Subscription endpoint returned HTTP {}", status.as_u16());
+    }
+
+    let detected_title = resp
+        .headers()
+        .get("profile-title")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_profile_title);
+
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| anyhow!("Failed to read subscription body: {}", e.without_url()))?;
+
+    Ok((detected_title, body))
+}
+
+fn parse_subscription_body(body: &str) -> Result<(String, Vec<Value>)> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Subscription response body is empty");
+    }
+    if trimmed.starts_with("happ://crypt") {
+        anyhow::bail!("Subscription returned encrypted happ://crypt format");
+    }
+
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        let obs = parse_json_outbounds(trimmed)?;
+        Ok(("json-xray".to_string(), obs))
+    } else {
+        parse_uri_subscription(trimmed)
+    }
+}
+
+fn sanitize_fetch_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("happ://crypt") {
+        return "Encrypted happ://crypt format is not supported".to_string();
+    }
+    if lower.contains("returned http ") {
+        if let Some(pos) = lower.find("returned http ") {
+            let suffix = &trimmed[pos..];
+            let short: String = suffix.chars().take(32).collect();
+            return format!("Subscription endpoint {short}");
+        }
+    }
+    if lower.contains("timed out") {
+        return "Subscription request timed out".to_string();
+    }
+    if lower.contains("empty") {
+        return "Subscription response is empty".to_string();
+    }
+    if lower.contains("no usable proxy") {
+        return "No usable proxy nodes found".to_string();
+    }
+    if lower.contains("invalid subscription url") || lower.contains("unsupported subscription") {
+        return "Invalid subscription URL or format".to_string();
+    }
+    "Failed to fetch or parse subscription".to_string()
 }
 
 fn is_builtin_protocol(proto: &str) -> bool {
@@ -250,6 +652,16 @@ fn parse_json_outbounds(text: &str) -> Result<Vec<Value>> {
                         single_entry_obs.push(o.clone());
                     }
                 }
+            } else if map
+                .get("protocol")
+                .and_then(|p| p.as_str())
+                .map(|p| !is_builtin_protocol(p))
+                .unwrap_or(false)
+            {
+                let item = Value::Object(map);
+                if !is_dummy_localhost_outbound(&item) {
+                    single_entry_obs.push(item);
+                }
             }
         }
         _ => anyhow::bail!("Unexpected JSON root type in subscription"),
@@ -274,14 +686,23 @@ fn parse_uri_subscription(text: &str) -> Result<(String, Vec<Value>)> {
     let mut outbounds = Vec::new();
     for line in decoded.lines() {
         let l = line.trim();
-        if l.is_empty() {
+        if l.is_empty() || l.starts_with('#') {
             continue;
         }
-        if l.starts_with("vless://") {
-            if let Ok(ob) = parse_vless_uri(l) {
-                if !is_dummy_localhost_outbound(&ob) {
-                    outbounds.push(ob);
-                }
+        let parsed = if l.starts_with("vless://") {
+            parse_vless_uri(l).ok()
+        } else if l.starts_with("trojan://") {
+            parse_trojan_uri(l).ok()
+        } else if l.starts_with("ss://") {
+            parse_shadowsocks_uri(l).ok()
+        } else if l.starts_with("vmess://") {
+            parse_vmess_uri(l).ok()
+        } else {
+            None
+        };
+        if let Some(ob) = parsed {
+            if !is_dummy_localhost_outbound(&ob) {
+                outbounds.push(ob);
             }
         }
     }
@@ -312,27 +733,7 @@ fn decode_base64_flexible(input: &str) -> Result<String> {
     String::from_utf8(bytes).context("Decoded base64 payload is not valid UTF-8")
 }
 
-fn parse_vless_uri(uri: &str) -> Result<Value> {
-    let parsed = Url::parse(uri)?;
-    let uuid = parsed.username().to_string();
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| anyhow!("VLESS URI missing host"))?
-        .trim_matches(|c| c == '[' || c == ']')
-        .to_string();
-    let port = parsed.port().unwrap_or(443);
-
-    let params: HashMap<String, String> = parsed
-        .query_pairs()
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-
-    let encryption = params
-        .get("encryption")
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .unwrap_or_else(|| "none".to_string());
-    let flow = params.get("flow").cloned().unwrap_or_default();
+fn build_stream_settings(params: &HashMap<String, String>, default_security: &str) -> Value {
     let network = params
         .get("type")
         .filter(|s| !s.is_empty())
@@ -342,14 +743,7 @@ fn parse_vless_uri(uri: &str) -> Result<Value> {
         .get("security")
         .filter(|s| !s.is_empty())
         .cloned()
-        .unwrap_or_else(|| "none".to_string());
-
-    let mut user = Map::new();
-    user.insert("id".to_string(), Value::String(uuid));
-    user.insert("encryption".to_string(), Value::String(encryption));
-    if !flow.is_empty() {
-        user.insert("flow".to_string(), Value::String(flow));
-    }
+        .unwrap_or_else(|| default_security.to_string());
 
     let mut stream = Map::new();
     stream.insert("network".to_string(), Value::String(network.clone()));
@@ -440,6 +834,40 @@ fn parse_vless_uri(uri: &str) -> Result<Value> {
         _ => {}
     }
 
+    Value::Object(stream)
+}
+
+fn parse_vless_uri(uri: &str) -> Result<Value> {
+    let parsed = Url::parse(uri)?;
+    let uuid = parsed.username().to_string();
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("VLESS URI missing host"))?
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_string();
+    let port = parsed.port().unwrap_or(443);
+
+    let params: HashMap<String, String> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+
+    let encryption = params
+        .get("encryption")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| "none".to_string());
+    let flow = params.get("flow").cloned().unwrap_or_default();
+
+    let mut user = Map::new();
+    user.insert("id".to_string(), Value::String(uuid));
+    user.insert("encryption".to_string(), Value::String(encryption));
+    if !flow.is_empty() {
+        user.insert("flow".to_string(), Value::String(flow));
+    }
+
+    let stream = build_stream_settings(&params, "none");
+
     Ok(json!({
         "protocol": "vless",
         "settings": {
@@ -449,8 +877,195 @@ fn parse_vless_uri(uri: &str) -> Result<Value> {
                 "users": [Value::Object(user)]
             }]
         },
-        "streamSettings": Value::Object(stream)
+        "streamSettings": stream
     }))
+}
+
+fn parse_trojan_uri(uri: &str) -> Result<Value> {
+    let parsed = Url::parse(uri)?;
+    let password = parsed.username().to_string();
+    if password.is_empty() {
+        anyhow::bail!("Trojan URI missing password");
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("Trojan URI missing host"))?
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_string();
+    let port = parsed.port().unwrap_or(443);
+    let params: HashMap<String, String> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+
+    let stream = build_stream_settings(&params, "tls");
+    Ok(json!({
+        "protocol": "trojan",
+        "settings": {
+            "servers": [{
+                "address": host,
+                "port": port,
+                "password": password
+            }]
+        },
+        "streamSettings": stream
+    }))
+}
+
+fn parse_shadowsocks_uri(uri: &str) -> Result<Value> {
+    let rest = uri
+        .strip_prefix("ss://")
+        .ok_or_else(|| anyhow!("Not a Shadowsocks URI"))?;
+    let without_frag = rest.split('#').next().unwrap_or(rest);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+
+    let (method, password, host, port) =
+        if let Some((userinfo, hostport)) = without_query.split_once('@') {
+            let creds = if userinfo.contains(':') {
+                userinfo.to_string()
+            } else {
+                decode_base64_flexible(userinfo)?
+            };
+            let (method, password) = creds
+                .split_once(':')
+                .ok_or_else(|| anyhow!("Invalid Shadowsocks credentials"))?;
+            let (host, port) = split_host_port(hostport)?;
+            (method.to_string(), password.to_string(), host, port)
+        } else {
+            let decoded = decode_base64_flexible(without_query)?;
+            let (creds, hostport) = decoded
+                .rsplit_once('@')
+                .ok_or_else(|| anyhow!("Invalid base64 Shadowsocks URI"))?;
+            let (method, password) = creds
+                .split_once(':')
+                .ok_or_else(|| anyhow!("Invalid Shadowsocks credentials"))?;
+            let (host, port) = split_host_port(hostport)?;
+            (method.to_string(), password.to_string(), host, port)
+        };
+
+    if method.is_empty() || host.is_empty() {
+        anyhow::bail!("Incomplete Shadowsocks URI");
+    }
+
+    Ok(json!({
+        "protocol": "shadowsocks",
+        "settings": {
+            "servers": [{
+                "address": host,
+                "port": port,
+                "method": method,
+                "password": password
+            }]
+        }
+    }))
+}
+
+fn parse_vmess_uri(uri: &str) -> Result<Value> {
+    let payload = uri
+        .strip_prefix("vmess://")
+        .ok_or_else(|| anyhow!("Not a VMess URI"))?
+        .trim();
+    let decoded = decode_base64_flexible(payload)?;
+    let obj: Value = serde_json::from_str(&decoded)?;
+
+    let host = obj
+        .get("add")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("VMess missing add"))?
+        .to_string();
+    let port: u16 = match obj.get("port") {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .ok_or_else(|| anyhow!("Invalid VMess port"))?,
+        Some(Value::String(s)) => s.trim().parse::<u16>()?,
+        _ => anyhow::bail!("VMess missing port"),
+    };
+    let uuid = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("VMess missing id"))?
+        .to_string();
+    let security = obj
+        .get("scy")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_string();
+
+    let mut params = HashMap::new();
+    if let Some(net) = obj
+        .get("net")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        params.insert("type".to_string(), net.to_string());
+    }
+    if let Some(tls) = obj
+        .get("tls")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        params.insert("security".to_string(), tls.to_string());
+    }
+    if let Some(sni) = obj
+        .get("sni")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        params.insert("sni".to_string(), sni.to_string());
+    }
+    if let Some(h) = obj
+        .get("host")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        params.insert("host".to_string(), h.to_string());
+    }
+    if let Some(p) = obj
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        params.insert("path".to_string(), p.to_string());
+    }
+    let stream = build_stream_settings(&params, "none");
+
+    Ok(json!({
+        "protocol": "vmess",
+        "settings": {
+            "vnext": [{
+                "address": host,
+                "port": port,
+                "users": [{
+                    "id": uuid,
+                    "security": security
+                }]
+            }]
+        },
+        "streamSettings": stream
+    }))
+}
+
+fn split_host_port(authority: &str) -> Result<(String, u16)> {
+    let trimmed = authority.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let end = rest
+            .find(']')
+            .ok_or_else(|| anyhow!("Unclosed IPv6 bracket"))?;
+        let host = &rest[..end];
+        let port = rest[end + 1..]
+            .strip_prefix(':')
+            .ok_or_else(|| anyhow!("Missing port"))?
+            .parse::<u16>()?;
+        return Ok((host.to_string(), port));
+    }
+    let (host, port) = trimmed
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("Missing port"))?;
+    Ok((host.to_string(), port.parse::<u16>()?))
 }
 
 fn sanitize_outbound(ob: &mut Value, new_tag: &str) {
@@ -508,4 +1123,112 @@ fn outbound_fingerprint(ob: &Value) -> u64 {
         .and_then(|v| v.as_str())
         .hash(&mut h);
     h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_plain_and_base64_profile_title() {
+        assert_eq!(
+            parse_profile_title("My Fast Pool"),
+            Some("My Fast Pool".to_string())
+        );
+        let b64 = base64::engine::general_purpose::STANDARD.encode("Каскад EU");
+        assert_eq!(
+            parse_profile_title(&format!("base64:{b64}")),
+            Some("Каскад EU".to_string())
+        );
+        assert_eq!(
+            parse_profile_title(&format!("BASE64: {b64}")),
+            Some("Каскад EU".to_string())
+        );
+        assert_eq!(parse_profile_title("   "), None);
+    }
+
+    #[test]
+    fn masks_subscription_urls_without_leaking_paths_or_tokens() {
+        assert_eq!(
+            mask_subscription_url("https://provider.example/s/secret-token-123?key=abc"),
+            "provider.example/***"
+        );
+        assert_eq!(
+            mask_subscription_url("vless://uuid@203.0.113.1:443?security=tls"),
+            "manual"
+        );
+        assert_eq!(
+            mask_subscription_url("inline://trojan://pass@203.0.113.2:443"),
+            "manual"
+        );
+    }
+
+    #[test]
+    fn allocates_slots_fairly_across_multiple_subscriptions() {
+        // Large + small subscription: small keeps all 10, large gets remaining 50.
+        assert_eq!(
+            allocate_slots_fairly(&[100, 10], &[None, None], 60),
+            vec![50, 10]
+        );
+        // Three subscriptions of different sizes: small gets all 5, rest split evenly.
+        assert_eq!(
+            allocate_slots_fairly(&[100, 40, 5], &[None, None, None], 60),
+            vec![28, 27, 5]
+        );
+        // Total candidates smaller than max_nodes: everyone gets all their nodes.
+        assert_eq!(
+            allocate_slots_fairly(&[12, 8, 4], &[None, None, None], 60),
+            vec![12, 8, 4]
+        );
+        // Three huge subscriptions split equally.
+        assert_eq!(
+            allocate_slots_fairly(&[200, 200, 200], &[None, None, None], 60),
+            vec![20, 20, 20]
+        );
+    }
+
+    #[test]
+    fn allocates_slots_with_per_subscription_max_nodes_cap_and_redistribution() {
+        // Sub 0 capped at 10; remaining 50 slots flow to Sub 1.
+        assert_eq!(
+            allocate_slots_fairly(&[100, 100], &[Some(10), None], 60),
+            vec![10, 50]
+        );
+        // Two capped subscriptions + one uncapped: unused slots redistribute fairly.
+        assert_eq!(
+            allocate_slots_fairly(&[80, 80, 80], &[Some(12), Some(8), None], 60),
+            vec![12, 8, 40]
+        );
+        // Cap larger than available candidates still respects candidate count.
+        assert_eq!(
+            allocate_slots_fairly(&[6, 100], &[Some(20), Some(30)], 60),
+            vec![6, 30]
+        );
+        // All capped below global max_nodes: total stays at sum of caps.
+        assert_eq!(
+            allocate_slots_fairly(&[50, 50], &[Some(15), Some(10)], 60),
+            vec![15, 10]
+        );
+    }
+
+    #[test]
+    fn parses_multi_protocol_inline_nodes() {
+        let vmess_payload = base64::engine::general_purpose::STANDARD.encode(
+            r#"{"add":"203.0.113.4","port":443,"id":"11111111-1111-1111-1111-111111111111","net":"ws","tls":"tls","sni":"edge.example"}"#,
+        );
+        let ss_creds = base64::engine::general_purpose::STANDARD.encode("aes-256-gcm:secret");
+        let inline = format!(
+            "inline://vless://22222222-2222-2222-2222-222222222222@203.0.113.1:443?security=tls\n\
+             trojan://secretpass@203.0.113.2:443?sni=trojan.example\n\
+             ss://{ss_creds}@203.0.113.3:8388#SSNode\n\
+             vmess://{vmess_payload}"
+        );
+        let payload = inline.strip_prefix("inline://").unwrap();
+        let (_, obs) = parse_subscription_body(payload).unwrap();
+        assert_eq!(obs.len(), 4);
+        assert_eq!(obs[0]["protocol"], "vless");
+        assert_eq!(obs[1]["protocol"], "trojan");
+        assert_eq!(obs[2]["protocol"], "shadowsocks");
+        assert_eq!(obs[3]["protocol"], "vmess");
+    }
 }

@@ -6,7 +6,7 @@ use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -28,6 +28,7 @@ pub struct StatusSnapshot {
     pub ip_masked: String,
     pub latency_ms: u64,
     pub active_port: u16,
+    pub proxy_port: u16,
     pub alive_nodes: usize,
     pub rotations: u64,
     pub proxied_requests: u64,
@@ -36,6 +37,11 @@ pub struct StatusSnapshot {
     pub rotating: bool,
     pub hooked: bool,
     pub xray_alive: bool,
+    pub setup_required: bool,
+    pub xray_found: bool,
+    pub active_scope: Option<String>,
+    pub active_subscription_id: Option<String>,
+    pub active_subscription_name: Option<String>,
     /// Total active saved limits, including IPs that are not in the current probe pool.
     pub cooldown_nodes: usize,
     pub active_cooldown_remaining_secs: u64,
@@ -55,6 +61,12 @@ pub struct CooldownView {
     pub reason: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct SubscriptionRuntimeStats {
+    pub total_nodes: usize,
+    pub last_error: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct NodeView {
     pub index: usize,
@@ -63,6 +75,8 @@ pub struct NodeView {
     pub ip_masked: String,
     pub latency_ms: u64,
     pub active: bool,
+    pub subscription_id: String,
+    pub subscription_name: String,
     pub cooldown_until: Option<u64>,
     pub cooldown_remaining_secs: u64,
     pub cooldown_reason: Option<String>,
@@ -130,7 +144,7 @@ impl PoolInner {
 
 pub struct NodeRotator {
     pool: RwLock<PoolInner>,
-    active: Arc<RwLock<LiveNode>>,
+    active: Arc<RwLock<Option<LiveNode>>>,
     failover_lock: Mutex<()>,
     switch_lock: Mutex<()>,
     rotation_tx: watch::Sender<bool>,
@@ -142,6 +156,11 @@ pub struct NodeRotator {
     proxied_requests: AtomicU64,
     hooked: AtomicBool,
     xray_alive: AtomicBool,
+    setup_required: AtomicBool,
+    xray_found: AtomicBool,
+    proxy_port: AtomicU16,
+    active_scope: RwLock<Option<String>>,
+    subscription_stats: RwLock<HashMap<String, SubscriptionRuntimeStats>>,
     last_host: RwLock<Option<String>>,
     events: StdMutex<VecDeque<String>>,
     cooldowns: Arc<CooldownBook>,
@@ -149,22 +168,22 @@ pub struct NodeRotator {
     started_at: Instant,
 }
 
-fn pick_initial_index(
+fn pick_initial_index_in(
     nodes: &[LiveNode],
+    indices: &[usize],
     active_cd: &HashMap<String, crate::cooldown::CooldownEntry>,
 ) -> usize {
-    nodes
+    indices
         .iter()
-        .enumerate()
-        .find(|(_, node)| !active_cd.contains_key(&node.ip))
-        .map(|(index, _)| index)
+        .copied()
+        .find(|&index| !active_cd.contains_key(&nodes[index].ip))
         .or_else(|| {
-            nodes
+            indices
                 .iter()
-                .enumerate()
-                .filter_map(|(index, node)| {
+                .copied()
+                .filter_map(|index| {
                     active_cd
-                        .get(&node.ip)
+                        .get(&nodes[index].ip)
                         .map(|entry| (index, entry.until_unix))
                 })
                 .min_by_key(|(index, until)| {
@@ -173,7 +192,15 @@ fn pick_initial_index(
                 })
                 .map(|(index, _)| index)
         })
-        .unwrap_or(0)
+        .unwrap_or_else(|| indices.first().copied().unwrap_or(0))
+}
+
+fn pick_initial_index(
+    nodes: &[LiveNode],
+    active_cd: &HashMap<String, crate::cooldown::CooldownEntry>,
+) -> usize {
+    let all: Vec<usize> = (0..nodes.len()).collect();
+    pick_initial_index_in(nodes, &all, active_cd)
 }
 
 impl NodeRotator {
@@ -185,10 +212,33 @@ impl NodeRotator {
         if nodes.is_empty() {
             anyhow::bail!("Cannot initialize NodeRotator with empty node list");
         }
+        Ok(Self::build(nodes, cooldowns, cooldown_policy, false, true))
+    }
+
+    pub fn new_empty(
+        cooldowns: Arc<CooldownBook>,
+        cooldown_policy: CooldownPolicy,
+        xray_found: bool,
+    ) -> Arc<Self> {
+        Self::build(Vec::new(), cooldowns, cooldown_policy, true, xray_found)
+    }
+
+    fn build(
+        nodes: Vec<LiveNode>,
+        cooldowns: Arc<CooldownBook>,
+        cooldown_policy: CooldownPolicy,
+        setup_required: bool,
+        xray_found: bool,
+    ) -> Arc<Self> {
         let now = unix_now();
         let active_cd = cooldowns.active_filtered(now);
-        let active_idx = pick_initial_index(&nodes, &active_cd);
-        let first = nodes[active_idx].clone();
+        let (active_idx, first) = if nodes.is_empty() {
+            (0, None)
+        } else {
+            let idx = pick_initial_index(&nodes, &active_cd);
+            let node = nodes[idx].clone();
+            (idx, Some(node))
+        };
         let restored = if active_cd.is_empty() {
             None
         } else {
@@ -217,6 +267,7 @@ impl NodeRotator {
         };
         let (rotation_tx, rotation_rx) = watch::channel(false);
         let (generation_tx, generation_rx) = watch::channel(0u64);
+        let has_nodes = first.is_some();
         let rotator = Arc::new(Self {
             pool: RwLock::new(PoolInner {
                 nodes,
@@ -234,7 +285,12 @@ impl NodeRotator {
             rotations: AtomicU64::new(0),
             proxied_requests: AtomicU64::new(0),
             hooked: AtomicBool::new(false),
-            xray_alive: AtomicBool::new(true),
+            xray_alive: AtomicBool::new(has_nodes && !setup_required),
+            setup_required: AtomicBool::new(setup_required),
+            xray_found: AtomicBool::new(xray_found),
+            proxy_port: AtomicU16::new(41987),
+            active_scope: RwLock::new(None),
+            subscription_stats: RwLock::new(HashMap::new()),
             last_host: RwLock::new(None),
             events: StdMutex::new(VecDeque::with_capacity(MAX_EVENTS)),
             cooldowns,
@@ -245,7 +301,7 @@ impl NodeRotator {
         if let Some(event) = restored {
             rotator.push_event(event);
         }
-        Ok(rotator)
+        rotator
     }
 
     fn report_cooldown_error(&self) {
@@ -262,15 +318,15 @@ impl NodeRotator {
         self.generation_seq.load(Ordering::Relaxed)
     }
 
-    pub async fn active_token(&self) -> ActiveToken {
+    pub async fn active_token(&self) -> Option<ActiveToken> {
         let _guard = self.switch_lock.lock().await;
-        let node = self.active.read().await.clone();
-        ActiveToken {
+        let node = self.active.read().await.clone()?;
+        Some(ActiveToken {
             ip: node.ip,
             ip_masked: node.ip_masked,
             country: node.country,
             generation: self.current_generation(),
-        }
+        })
     }
 
     fn bump_generation(&self) {
@@ -280,6 +336,114 @@ impl NodeRotator {
 
     pub fn set_xray_alive(&self, alive: bool) {
         self.xray_alive.store(alive, Ordering::Relaxed);
+    }
+
+    pub fn set_proxy_port(&self, port: u16) {
+        self.proxy_port.store(port, Ordering::Relaxed);
+    }
+
+    pub fn set_setup_state(&self, setup_required: bool, xray_found: bool) {
+        self.setup_required.store(setup_required, Ordering::Relaxed);
+        self.xray_found.store(xray_found, Ordering::Relaxed);
+    }
+
+    pub async fn enter_setup_mode(&self, xray_found: bool) {
+        let _guard = self.switch_lock.lock().await;
+        {
+            let mut pool = self.pool.write().await;
+            pool.nodes.clear();
+            pool.active_idx = 0;
+            pool.quarantined_until.clear();
+        }
+        *self.active.write().await = None;
+        self.setup_required.store(true, Ordering::Relaxed);
+        self.xray_found.store(xray_found, Ordering::Relaxed);
+        self.xray_alive.store(false, Ordering::Relaxed);
+        self.bump_generation();
+    }
+
+    pub async fn set_subscription_stats(&self, stats: HashMap<String, SubscriptionRuntimeStats>) {
+        *self.subscription_stats.write().await = stats;
+    }
+
+    pub async fn subscription_stats_snapshot(&self) -> HashMap<String, SubscriptionRuntimeStats> {
+        self.subscription_stats.read().await.clone()
+    }
+
+    pub async fn rename_subscription(&self, id: &str, new_name: &str) {
+        {
+            let mut pool = self.pool.write().await;
+            for node in &mut pool.nodes {
+                if node.subscription_id == id {
+                    node.subscription_name = new_name.to_string();
+                }
+            }
+        }
+        let mut active = self.active.write().await;
+        if let Some(node) = active.as_mut() {
+            if node.subscription_id == id {
+                node.subscription_name = new_name.to_string();
+            }
+        }
+    }
+
+    pub async fn active_scope(&self) -> Option<String> {
+        self.active_scope.read().await.clone()
+    }
+
+    pub async fn set_scope(&self, scope: Option<String>) -> Option<LiveNode> {
+        let _guard = self.switch_lock.lock().await;
+        let normalized = scope
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        *self.active_scope.write().await = normalized.clone();
+
+        let now = unix_now();
+        let active_cd = self.cooldowns.snapshot_active(now).await;
+        self.report_cooldown_error();
+
+        let switched = {
+            let mut pool = self.pool.write().await;
+            if let Some(ref target_sub) = normalized {
+                let cur_matches = pool
+                    .nodes
+                    .get(pool.active_idx)
+                    .is_some_and(|n| n.subscription_id == *target_sub);
+                if !cur_matches {
+                    let sub_indices: Vec<usize> = pool
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, n)| (n.subscription_id == *target_sub).then_some(i))
+                        .collect();
+                    if !sub_indices.is_empty() {
+                        let next_idx = pick_initial_index_in(&pool.nodes, &sub_indices, &active_cd);
+                        pool.active_idx = next_idx;
+                        Some(pool.nodes[next_idx].clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(next_node) = switched {
+            *self.active.write().await = Some(next_node.clone());
+            self.rotations.fetch_add(1, Ordering::Relaxed);
+            self.bump_generation();
+            self.push_event(format!(
+                "SELECT -> {} ({} ms, port {})",
+                node_label(&next_node.country, &next_node.ip_masked),
+                next_node.latency_ms,
+                next_node.local_port
+            ));
+        }
+
+        self.active.read().await.clone()
     }
 
     pub async fn notify_xray_restarted(&self) {
@@ -320,8 +484,17 @@ impl NodeRotator {
             .unwrap_or_default()
     }
 
-    pub async fn current(&self) -> LiveNode {
+    pub async fn try_current(&self) -> Option<LiveNode> {
         self.active.read().await.clone()
+    }
+
+    #[cfg(test)]
+    pub async fn current(&self) -> LiveNode {
+        self.active
+            .read()
+            .await
+            .clone()
+            .expect("test rotator has an active node")
     }
 
     pub async fn nodes_snapshot(&self) -> Vec<NodeView> {
@@ -329,11 +502,14 @@ impl NodeRotator {
         let active_cd = self.cooldowns.snapshot_active(now).await;
         self.report_cooldown_error();
         let pool = self.pool.read().await;
-        let cur_port = pool
-            .nodes
-            .get(pool.active_idx)
-            .map(|n| n.local_port)
-            .unwrap_or(0);
+        let cur_port = if pool.nodes.is_empty() {
+            0
+        } else {
+            pool.nodes
+                .get(pool.active_idx)
+                .map(|n| n.local_port)
+                .unwrap_or(0)
+        };
         pool.nodes
             .iter()
             .enumerate()
@@ -345,7 +521,9 @@ impl NodeRotator {
                     country: normalize_country(&n.country),
                     ip_masked: n.ip_masked.clone(),
                     latency_ms: n.latency_ms,
-                    active: n.local_port == cur_port,
+                    active: cur_port != 0 && n.local_port == cur_port,
+                    subscription_id: n.subscription_id.clone(),
+                    subscription_name: n.subscription_name.clone(),
                     cooldown_until: entry.map(|e| e.until_unix),
                     cooldown_remaining_secs: entry
                         .map(|e| e.until_unix.saturating_sub(now))
@@ -403,17 +581,32 @@ impl NodeRotator {
         });
         let cur = self.active.read().await.clone();
         let last_host = self.last_host.read().await.clone();
-        let active_entry = active_cd
-            .get(&cur.ip)
+        let active_scope = self.active_scope.read().await.clone();
+        let active_entry = cur
+            .as_ref()
+            .and_then(|node| active_cd.get(&node.ip))
             .filter(|entry| entry.until_unix > now);
         let active_cooldown_remaining_secs = active_entry
             .map(|e| e.until_unix.saturating_sub(now))
             .unwrap_or(0);
+        let (country, ip_masked, latency_ms, active_port, active_sub_id, active_sub_name) =
+            match cur {
+                Some(node) => (
+                    normalize_country(&node.country),
+                    node.ip_masked,
+                    node.latency_ms,
+                    node.local_port,
+                    (!node.subscription_id.is_empty()).then_some(node.subscription_id),
+                    (!node.subscription_name.is_empty()).then_some(node.subscription_name),
+                ),
+                None => (String::new(), String::new(), 0, 0, None, None),
+            };
         StatusSnapshot {
-            country: normalize_country(&cur.country),
-            ip_masked: cur.ip_masked,
-            latency_ms: cur.latency_ms,
-            active_port: cur.local_port,
+            country,
+            ip_masked,
+            latency_ms,
+            active_port,
+            proxy_port: self.proxy_port.load(Ordering::Relaxed),
             alive_nodes,
             rotations: self.rotations.load(Ordering::Relaxed),
             proxied_requests: self.proxied_requests.load(Ordering::Relaxed),
@@ -422,6 +615,11 @@ impl NodeRotator {
             rotating: *self.rotation_rx.borrow(),
             hooked: self.hooked.load(Ordering::Relaxed),
             xray_alive: self.xray_alive.load(Ordering::Relaxed),
+            setup_required: self.setup_required.load(Ordering::Relaxed),
+            xray_found: self.xray_found.load(Ordering::Relaxed),
+            active_scope,
+            active_subscription_id: active_sub_id,
+            active_subscription_name: active_sub_name,
             cooldown_nodes: active_cd.len(),
             active_cooldown_remaining_secs,
             cooldown_triggered_at: active_entry
@@ -456,7 +654,7 @@ impl NodeRotator {
             (next_node, prev_port != Some(port))
         };
 
-        *self.active.write().await = next_node.clone();
+        *self.active.write().await = Some(next_node.clone());
         if changed {
             let count = self.rotations.fetch_add(1, Ordering::Relaxed) + 1;
             self.bump_generation();
@@ -512,6 +710,7 @@ impl NodeRotator {
         let mono_now = Instant::now();
         let active_cd = self.cooldowns.snapshot_active(now).await;
         self.report_cooldown_error();
+        let scope = self.active_scope.read().await.clone();
         let (next_node, exhausted_waited_secs) = {
             let mut pool = self.pool.write().await;
             if pool.nodes.is_empty() {
@@ -522,23 +721,47 @@ impl NodeRotator {
             let cur_idx = pool.active_idx.min(len - 1);
             let cur_node = pool.nodes[cur_idx].clone();
             let cur_hash = cur_node.ip_hash;
+
+            // Restrict candidates to active_scope when set; fall back to all nodes
+            // only if the scoped subscription has 0 alive nodes in the pool.
+            let candidate_indices: Vec<usize> = match scope.as_deref() {
+                Some(sub_id) => {
+                    let scoped: Vec<usize> = pool
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, n)| (n.subscription_id == sub_id).then_some(i))
+                        .collect();
+                    if scoped.is_empty() {
+                        (0..len).collect()
+                    } else {
+                        scoped
+                    }
+                }
+                None => (0..len).collect(),
+            };
+
             let on_cooldown =
                 |node: &LiveNode| active_cd.get(&node.ip).is_some_and(|e| e.until_unix > now);
 
             let best_free = |skip_quarantine: bool, filter: &dyn Fn(&LiveNode) -> bool| {
-                pool.nodes
+                candidate_indices
                     .iter()
-                    .enumerate()
-                    .filter(|(_, node)| !on_cooldown(node) && node.ip_hash != cur_hash)
-                    .filter(|(_, node)| {
-                        !skip_quarantine || !pool.is_quarantined(node.local_port, mono_now)
+                    .copied()
+                    .filter(|&index| {
+                        let node = &pool.nodes[index];
+                        !on_cooldown(node) && node.ip_hash != cur_hash
                     })
-                    .filter(|(_, node)| filter(node))
-                    .min_by_key(|(index, node)| {
+                    .filter(|&index| {
+                        !skip_quarantine
+                            || !pool.is_quarantined(pool.nodes[index].local_port, mono_now)
+                    })
+                    .filter(|&index| filter(&pool.nodes[index]))
+                    .min_by_key(|&index| {
+                        let node = &pool.nodes[index];
                         let q_until = pool.quarantined_until.get(&node.local_port).copied();
-                        (q_until, node.latency_ms, *index)
+                        (q_until, node.latency_ms, index)
                     })
-                    .map(|(index, _)| index)
             };
             let cur_octet = first_octet(&cur_node.ip);
             let pick_free = |skip_quarantine: bool| {
@@ -557,25 +780,29 @@ impl NodeRotator {
                     best_free(skip_quarantine, &|_| true)
                 }
             };
-            let has_other_ip = pool.nodes.iter().any(|node| node.ip_hash != cur_hash);
+            let has_other_ip = candidate_indices
+                .iter()
+                .any(|&index| pool.nodes[index].ip_hash != cur_hash);
             if !has_other_ip {
                 anyhow::bail!("Only 1 unique IP node is alive; cannot switch to a different IP");
             }
 
             let free_diff = pick_free(true).or_else(|| pick_free(false));
-            let any_free = pool.nodes.iter().any(|node| !on_cooldown(node));
+            let any_free = candidate_indices
+                .iter()
+                .any(|&index| !on_cooldown(&pool.nodes[index]));
             let allow_cooldown_fallback = !any_free || reason == "upstream-failover";
 
             let (target_idx, waited_secs) = if let Some(index) = free_diff {
                 (index, None)
             } else if allow_cooldown_fallback {
-                // Every other live node is on cooldown: pick a different IP that recovers first.
-                let (index, until) = pool
-                    .nodes
+                // Every other live node in scope is on cooldown: pick a different IP that recovers first.
+                let (index, until) = candidate_indices
                     .iter()
-                    .enumerate()
-                    .filter(|(_, node)| node.ip_hash != cur_hash)
-                    .filter_map(|(index, node)| {
+                    .copied()
+                    .filter(|&index| pool.nodes[index].ip_hash != cur_hash)
+                    .filter_map(|index| {
+                        let node = &pool.nodes[index];
                         active_cd
                             .get(&node.ip)
                             .filter(|entry| entry.until_unix > now)
@@ -615,7 +842,7 @@ impl NodeRotator {
             ));
         }
 
-        *self.active.write().await = next_node.clone();
+        *self.active.write().await = Some(next_node.clone());
         let count = self.rotations.fetch_add(1, Ordering::Relaxed) + 1;
         self.bump_generation();
 
@@ -750,7 +977,7 @@ impl NodeRotator {
             pool.quarantined_until
                 .insert(failed_port, Instant::now() + QUARANTINE_TTL);
         }
-        let cur = self.active.read().await.clone();
+        let cur = self.active.read().await.clone()?;
         if cur.local_port != failed_port {
             return Some(cur);
         }
@@ -770,18 +997,43 @@ impl NodeRotator {
         }
         let _guard = self.switch_lock.lock().await;
         let prev = self.active.read().await.clone();
+        let scope = self.active_scope.read().await.clone();
         let now = unix_now();
         let active_cd = self.cooldowns.active_filtered(now);
-        let keep_idx = if active_cd.contains_key(&prev.ip) {
-            pick_initial_index(&new_nodes, &active_cd)
-        } else {
-            new_nodes
+
+        let preferred_indices: Vec<usize> = match scope.as_deref() {
+            Some(sub_id) => {
+                let scoped: Vec<usize> = new_nodes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, n)| (n.subscription_id == sub_id).then_some(i))
+                    .collect();
+                if scoped.is_empty() {
+                    (0..new_nodes.len()).collect()
+                } else {
+                    scoped
+                }
+            }
+            None => (0..new_nodes.len()).collect(),
+        };
+
+        let keep_idx = match prev.as_ref() {
+            Some(prev_node) if !active_cd.contains_key(&prev_node.ip) => preferred_indices
                 .iter()
-                .position(|n| n.ip_hash == prev.ip_hash)
-                .unwrap_or_else(|| pick_initial_index(&new_nodes, &active_cd))
+                .copied()
+                .find(|&i| new_nodes[i].ip_hash == prev_node.ip_hash)
+                .unwrap_or_else(|| {
+                    pick_initial_index_in(&new_nodes, &preferred_indices, &active_cd)
+                }),
+            _ => pick_initial_index_in(&new_nodes, &preferred_indices, &active_cd),
         };
         let chosen = new_nodes[keep_idx].clone();
-        let node_changed = chosen.ip_hash != prev.ip_hash || chosen.local_port != prev.local_port;
+        let node_changed = match prev {
+            Some(prev_node) => {
+                chosen.ip_hash != prev_node.ip_hash || chosen.local_port != prev_node.local_port
+            }
+            None => false,
+        };
 
         {
             let mut pool = self.pool.write().await;
@@ -790,7 +1042,8 @@ impl NodeRotator {
             pool.quarantined_until.clear();
         }
 
-        *self.active.write().await = chosen.clone();
+        *self.active.write().await = Some(chosen.clone());
+        self.setup_required.store(false, Ordering::Relaxed);
         if node_changed {
             self.rotations.fetch_add(1, Ordering::Relaxed);
             self.bump_generation();
@@ -1191,7 +1444,10 @@ async fn connect_target_fresh(
         return Ok((stream, None, gen_rx, start_gen));
     }
 
-    let mut candidate = rotator.current().await;
+    let mut candidate = rotator
+        .try_current()
+        .await
+        .ok_or_else(|| anyhow!("No active proxy node configured"))?;
     let mut last_err: Option<anyhow::Error> = None;
 
     for attempt in 0..MAX_FAILOVER_ATTEMPTS {
@@ -1213,7 +1469,10 @@ async fn connect_target_fresh(
                         // switch cleanly to the new active node instead of sending 200
                         // and immediately dropping the tunnel with ECONNRESET.
                         drop(stream);
-                        candidate = rotator.current().await;
+                        let Some(next) = rotator.try_current().await else {
+                            anyhow::bail!("No active proxy node available after rotation");
+                        };
+                        candidate = next;
                         continue;
                     }
                     AttemptGenCheck::StaleExhausted => {
@@ -1548,6 +1807,18 @@ mod tests {
     }
 
     fn make_node_with(port: u16, latency_ms: u64, suffix: u8, country: &str, ip: &str) -> LiveNode {
+        make_node_sub(port, latency_ms, suffix, country, ip, "sub-1", "Sub 1")
+    }
+
+    fn make_node_sub(
+        port: u16,
+        latency_ms: u64,
+        suffix: u8,
+        country: &str,
+        ip: &str,
+        sub_id: &str,
+        sub_name: &str,
+    ) -> LiveNode {
         LiveNode {
             slot_index: usize::from(port - 42_000),
             local_port: port,
@@ -1556,6 +1827,8 @@ mod tests {
             ip: ip.to_string(),
             ip_masked: mask_ip(ip),
             ip_hash: u64::from(suffix),
+            subscription_id: sub_id.to_string(),
+            subscription_name: sub_name.to_string(),
         }
     }
 
@@ -1637,7 +1910,7 @@ mod tests {
     async fn log_limit_marks_active_ip_and_rotates() {
         let (rotator, _) = make_rotator(vec![make_node(42_001, 50, 1), make_node(42_002, 80, 2)]);
         let before = unix_now();
-        let token = rotator.active_token().await;
+        let token = rotator.active_token().await.unwrap();
         rotator
             .apply_log_limit(token, LimitReset::UtcMidnight)
             .await;
@@ -1673,13 +1946,13 @@ mod tests {
             make_node_with(42_004, 80, 14, "FI", "203.0.113.14"),
         ]);
 
-        let first = rotator.active_token().await;
+        let first = rotator.active_token().await.unwrap();
         rotator
             .apply_log_limit(first, LimitReset::UtcMidnight)
             .await;
         assert_eq!(rotator.current().await.local_port, 42_002);
 
-        let second = rotator.active_token().await;
+        let second = rotator.active_token().await.unwrap();
         rotator
             .apply_log_limit(second, LimitReset::UtcMidnight)
             .await;
@@ -1698,7 +1971,7 @@ mod tests {
             make_node_with(42_003, 70, 23, "DE", "192.0.2.23"),
         ]);
 
-        let token = rotator.active_token().await;
+        let token = rotator.active_token().await.unwrap();
         rotator
             .apply_log_limit(token.clone(), LimitReset::UtcMidnight)
             .await;
@@ -1724,7 +1997,7 @@ mod tests {
             make_node_with(42_003, 90, 33, "SE", "198.51.100.33"),
         ]);
 
-        let token = rotator.active_token().await;
+        let token = rotator.active_token().await.unwrap();
         assert_eq!(token.country, "EE");
         rotator
             .apply_log_limit(token, LimitReset::UtcMidnight)
@@ -1743,7 +2016,7 @@ mod tests {
             make_node_with(42_003, 90, 43, "EE", "198.51.100.43"),
         ]);
 
-        let token = rotator.active_token().await;
+        let token = rotator.active_token().await.unwrap();
         rotator
             .apply_log_limit(token, LimitReset::UtcMidnight)
             .await;
@@ -2045,5 +2318,46 @@ mod tests {
             verify_attempt_generation(5, 6, false),
             AttemptGenCheck::StaleExhausted
         );
+    }
+
+    #[tokio::test]
+    async fn active_scope_restricts_rotation_and_clears_back_to_all() {
+        let (rotator, _) = make_rotator(vec![
+            make_node_sub(42_001, 40, 1, "EE", "203.0.113.1", "fast", "Fast"),
+            make_node_sub(42_002, 50, 2, "FI", "203.0.113.2", "fast", "Fast"),
+            make_node_sub(42_003, 200, 3, "DE", "198.51.100.3", "cascade", "Cascade"),
+            make_node_sub(42_004, 240, 4, "NL", "198.51.100.4", "cascade", "Cascade"),
+        ]);
+
+        // Default scope = None -> starts on fastest node in "fast".
+        assert_eq!(rotator.current().await.subscription_id, "fast");
+
+        // Scope to "cascade" immediately switches active node into "cascade".
+        let switched = rotator
+            .set_scope(Some("cascade".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(switched.subscription_id, "cascade");
+        assert_eq!(switched.local_port, 42_003);
+
+        // Subsequent hops stay strictly inside "cascade", never jumping to faster "fast" nodes.
+        let hop1 = rotator.rotate("test-hop").await.unwrap();
+        assert_eq!(hop1.subscription_id, "cascade");
+        assert_eq!(hop1.local_port, 42_004);
+        let hop2 = rotator.rotate("test-hop").await.unwrap();
+        assert_eq!(hop2.subscription_id, "cascade");
+        assert_eq!(hop2.local_port, 42_003);
+
+        let st = rotator.status().await;
+        assert_eq!(st.active_scope.as_deref(), Some("cascade"));
+        assert_eq!(st.active_subscription_id.as_deref(), Some("cascade"));
+        assert_eq!(st.active_subscription_name.as_deref(), Some("Cascade"));
+
+        // Clearing scope back to None allows rotating back to the fastest node across all subs.
+        rotator.set_scope(None).await;
+        let back = rotator.rotate("test-hop").await.unwrap();
+        assert_eq!(back.subscription_id, "fast");
+        assert_eq!(back.local_port, 42_001);
+        assert_eq!(rotator.status().await.active_scope, None);
     }
 }

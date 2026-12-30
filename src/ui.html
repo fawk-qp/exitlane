@@ -22,32 +22,110 @@
 ::-webkit-scrollbar-track { background:transparent }
 ::-webkit-scrollbar-thumb { background:rgba(255,255,255,0.10); border-radius:999px }
 ::-webkit-scrollbar-thumb:hover { background:rgba(255,255,255,0.20) }
-body,button,input,kbd,time { font-variant-numeric:tabular-nums }
-body,h1,h2 { margin:0 }
+body,button,input,select,textarea,kbd,time { font-variant-numeric:tabular-nums }
+body,h1,h2,h3,p { margin:0 }
 body {
   height:100dvh; min-height:612px; max-width:1200px; margin:auto; padding:16px;
   display:grid; grid-template-columns:minmax(0,1fr);
   grid-template-rows:auto auto auto minmax(0,1fr) auto; gap:12px;
 }
+#dashboard,.col-left,.col-right { display:contents }
+#subs-card,#quota-card,#conn-card { display:none }
 header,.line,button,.search { display:flex; align-items:center; gap:8px }
-header { min-height:32px; gap:12px }
+header { min-height:32px; gap:12px; justify-content:space-between; width:100% }
+.header-meta { display:flex; align-items:center; gap:10px; min-width:0; flex-wrap:wrap; justify-content:flex-end }
 h1 { font-size:16px; font-weight:650; letter-spacing:-.4px }
 h2 { font-size:14px; font-weight:600 }
+h3 { font-size:13px; font-weight:600 }
 .sub,#up { color:var(--sub); font-size:12px }
 .mono,kbd,#events { font-family:"Cascadia Mono","Consolas",ui-monospace,monospace }
 svg { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.75;
   stroke-linecap:round; stroke-linejoin:round; flex:none }
-#state { margin-left:auto; font-size:12px; font-weight:500 }
+#state { font-size:12px; font-weight:500; white-space:nowrap }
 #state::before { content:""; width:8px; height:8px; border-radius:50%; background:var(--muted) }
 [data-state=Active] #state::before { background:var(--good) }
 [data-state=Rotating] #state::before { background:var(--warn); animation:blink 1s ease-in-out infinite }
+[data-state=Setup] #state::before { background:var(--accent) }
 [data-state=XrayDown] #state { color:var(--bad) }
 [data-state=XrayDown] #state::before { background:var(--bad) }
 @keyframes blink { 50% { opacity:.5 } }
-.hook { border:1px solid var(--line); border-radius:4px; padding:0 8px; height:24px; gap:4px }
+@keyframes fadeIn { from { opacity:0; transform:translateY(4px) } to { opacity:1; transform:none } }
+.hook { border:1px solid var(--line); border-radius:4px; padding:0 8px; height:24px; gap:4px; white-space:nowrap }
 .hook svg { width:14px }
+.header-stop { height:26px; padding:0 10px; font-size:12px; background:var(--control);
+  border-color:var(--line); gap:6px; flex:none }
+.header-stop svg { width:13px; height:13px }
+.header-stop:hover:enabled,.header-stop.confirm { color:var(--bad); border-color:var(--bad) }
+.header-stop.confirm svg { display:none }
+body:not([data-mode=setup]) .header-stop { display:none }
 .panel { background:var(--panel); border:1px solid var(--line); border-radius:12px; min-width:0; min-height:0 }
-#hero { padding:16px; display:grid; grid-template-columns:minmax(0,1fr) auto; gap:12px }
+body.entering .panel:not(#setup-view),body.entering nav { animation:fadeIn .18s ease-out }
+
+/* Setup / onboarding mode */
+#setup-view { display:none; grid-column:1/-1; min-height:0; overflow:auto; padding:8px 0 }
+body[data-mode=setup] {
+  max-width:1200px;
+  grid-template-columns:minmax(0,1fr);
+  grid-template-rows:auto minmax(0,1fr) auto;
+}
+body[data-mode=setup] #hero,
+body[data-mode=setup] nav,
+body[data-mode=setup] .pool,
+body[data-mode=setup] #subs-card,
+body[data-mode=setup] #quota-card,
+body[data-mode=setup] #conn-card { display:none }
+body[data-mode=setup] #setup-view {
+  display:flex; align-items:center; justify-content:center;
+}
+.setup-card { width:min(520px,100%); padding:24px; display:flex; flex-direction:column; gap:16px }
+.setup-head { display:flex; align-items:flex-start; gap:12px }
+.setup-icon { width:36px; height:36px; border-radius:8px; background:var(--control);
+  border:1px solid var(--edge); display:grid; place-items:center; flex:none; color:var(--text) }
+.setup-icon.warn { color:var(--warn); border-color:rgba(234,179,8,.28); background:rgba(234,179,8,.08) }
+.setup-head h2 { font-size:17px; font-weight:600; line-height:22px; letter-spacing:-.3px }
+.setup-head p { margin-top:4px; font-size:12px; color:var(--sub); line-height:18px }
+.setup-paths { padding:10px 12px; border-radius:8px; background:var(--window);
+  border:1px solid var(--line); display:flex; flex-direction:column; gap:4px; font-size:12px }
+.setup-paths span { color:var(--sub) }
+.setup-paths code { font-family:"Cascadia Mono","Consolas",ui-monospace,monospace; color:var(--text) }
+.setup-note { font-size:12px; color:var(--sub); line-height:18px }
+.field { display:flex; flex-direction:column; gap:6px; min-width:0 }
+.field-label { display:flex; align-items:baseline; justify-content:space-between; gap:8px;
+  font-size:12px; font-weight:500; color:var(--text) }
+.field-label .hint { font-weight:400; color:var(--sub); font-size:11px }
+.field-hint { font-size:11px; color:var(--sub); line-height:16px }
+.input,.select,.textarea { width:100%; font-family:inherit; font-size:12px; color:var(--text);
+  background:var(--window); border:1px solid var(--edge); border-radius:8px;
+  padding:8px 10px; outline:none; transition:border-color .12s }
+.select { height:34px; padding:0 10px; cursor:pointer }
+.select option { background:var(--panel); color:var(--text) }
+.textarea { font-family:"Cascadia Mono","Consolas",ui-monospace,monospace; line-height:1.45;
+  resize:vertical; min-height:76px }
+.textarea.compact { min-height:56px }
+.input:hover,.select:hover,.textarea:hover { border-color:rgba(255,255,255,0.18) }
+.input:focus,.select:focus,.textarea:focus { border-color:var(--accent) }
+.input::placeholder,.textarea::placeholder { color:var(--muted) }
+.input:disabled,.select:disabled,.textarea:disabled { opacity:.6; cursor:default }
+.form-msg { font-size:12px; line-height:17px; padding:8px 10px; border-radius:8px;
+  background:rgba(229,107,111,.09); border:1px solid rgba(229,107,111,.28); color:var(--bad) }
+.form-msg.info { background:rgba(79,130,230,.09); border-color:rgba(79,130,230,.28); color:var(--text) }
+.form-msg[hidden] { display:none }
+.setup-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
+.btn-primary { height:36px; padding:0 16px; background:#e2e5ec; color:#16181d; font-weight:550 }
+.btn-primary:hover:enabled { background:#f3f4f7 }
+.btn-primary:active:enabled { background:#cfd3dc }
+.btn-primary:disabled:not([aria-busy=true]) { opacity:.5 }
+.btn-primary:focus-visible { outline-offset:2px }
+.btn-secondary { height:32px; padding:0 12px; background:var(--control); border-color:var(--line); font-size:12px }
+.btn-secondary:hover:enabled { border-color:var(--edge) }
+.btn-secondary:disabled:not([aria-busy=true]) { opacity:.5 }
+.btn-danger { height:32px; padding:0 12px; font-size:12px; color:var(--sub); border-color:var(--line); background:transparent }
+.btn-danger:hover:enabled,.btn-danger.confirm { color:var(--bad); border-color:var(--bad); background:rgba(229,107,111,.08) }
+.btn-danger:disabled { opacity:.45 }
+#setup-submit { flex:1 1 auto }
+
+/* Hero */
+#hero { padding:16px; display:grid; grid-template-columns:minmax(0,1fr) auto; gap:12px; flex:none }
 .flag { display:inline-flex; align-items:center; justify-content:center; flex:none;
   width:22px; height:17px; border:none; padding:0; background:transparent;
   clip-path:inset(1px round 3px);
@@ -60,10 +138,17 @@ svg { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.75
 .row .flag:not(.iso) { filter:brightness(0.84) contrast(0.96); transition:filter 150ms ease }
 .row:hover .flag:not(.iso),.row[aria-pressed=true] .flag:not(.iso),
 .identity .flag:not(.iso) { filter:brightness(0.92) }
+.identity { min-width:0 }
 .identity h2 { font-size:22px; font-weight:600; line-height:28px; letter-spacing:-.5px }
 #country,.metrics b,.node-name { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
-.endpoint { margin-top:4px; line-height:20px }
-#port { color:var(--sub) }
+.endpoint { margin-top:4px; line-height:20px; min-width:0 }
+#port { color:var(--sub); flex:none }
+#ip { flex:none }
+.hero-sub { font-family:"Segoe UI Variable","Segoe UI",system-ui,-apple-system,sans-serif;
+  font-size:11px; font-weight:500; color:var(--sub); background:var(--control);
+  border:1px solid var(--line); border-radius:4px; padding:0 6px; height:18px; line-height:16px;
+  min-width:0; max-width:150px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; flex:0 1 auto }
+.hero-sub[hidden] { display:none }
 .mark-btn { width:20px; height:20px; padding:0; border-radius:4px; color:var(--sub); flex:none }
 .mark-btn svg { width:13px; height:13px }
 .mark-btn:hover:enabled { color:var(--warn); background:rgba(234,179,8,.10) }
@@ -88,7 +173,7 @@ button:hover:enabled { background:var(--control) }
 button:active:enabled { background:var(--edge) }
 button:disabled { cursor:default }
 :focus-visible { outline:2px solid var(--accent); outline-offset:-2px }
-nav { display:grid; grid-template-columns:1.2fr 1fr 1fr; gap:8px }
+nav { display:grid; grid-template-columns:1.2fr 1fr 1fr; gap:8px; flex:none }
 nav button { height:36px; font-weight:500; background:var(--control); border-color:var(--line); gap:8px }
 nav svg { width:14px; height:14px }
 nav button:hover:enabled { border-color:var(--edge) }
@@ -102,16 +187,96 @@ kbd { background:rgba(22,24,29,.09); border:1px solid rgba(22,24,29,.14); color:
 #shutdown:hover:enabled,#shutdown.confirm { color:var(--bad); border-color:var(--bad) }
 #shutdown.confirm svg,button[aria-busy=true] :is(svg,kbd) { display:none }
 button[aria-busy=true]::before { content:""; width:12px; height:12px; border:2px solid;
-  border-right-color:transparent; border-radius:50%; animation:spin .7s linear infinite }
+  border-right-color:transparent; border-radius:50%; animation:spin .7s linear infinite; flex:none }
 @keyframes spin { to { transform:rotate(360deg) } }
-.pool { display:grid; grid-template-rows:auto auto minmax(0,1fr); gap:8px; padding:12px 0 8px }
+
+/* Wide-screen side cards (Subscriptions, Quota & Limits, Connection) */
+.card-head { display:flex; align-items:center; justify-content:space-between; gap:8px;
+  padding:10px 12px; min-height:40px }
+.card-head h2 { display:flex; align-items:center; gap:6px; min-width:0 }
+.card-head-actions { display:flex; align-items:center; gap:6px; flex:none }
+.card-btn { height:24px; padding:0 8px; font-size:11px; color:var(--sub);
+  background:var(--control); border-color:var(--line); border-radius:6px; gap:4px }
+.card-btn:hover:enabled { color:var(--text); border-color:var(--edge) }
+.card-btn:disabled { opacity:.45 }
+.card-btn[hidden] { display:none }
+
+#subs-card-list { border-top:1px solid rgba(255,255,255,0.035); overflow-y:auto;
+  max-height:248px; display:flex; flex-direction:column }
+.sub-card-row { display:flex; align-items:center; gap:8px; padding:8px 12px 8px 10px;
+  border-left:2px solid transparent; border-bottom:1px solid var(--line);
+  transition:background-color .12s,border-color .12s,opacity .15s }
+.sub-card-row:last-child { border-bottom:none }
+.sub-card-row:hover { background:var(--row-hover) }
+.sub-card-row[aria-selected=true] { background:var(--row-active); border-left-color:var(--accent) }
+.sub-card-row.disabled { opacity:.62 }
+.sub-card-main { flex:1 1 auto; min-width:0; display:flex; flex-direction:column; gap:2px;
+  cursor:pointer; outline:none; border-radius:4px }
+.sub-card-main:focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+.sub-card-top { display:flex; align-items:center; gap:6px; min-width:0 }
+.sub-card-name { font-size:12px; font-weight:600; color:var(--text); min-width:0;
+  overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.sub-card-scope { width:6px; height:6px; border-radius:50%; background:var(--accent); flex:none }
+.sub-card-scope[hidden] { display:none }
+.sub-card-count { margin-left:auto; font-size:11px; color:var(--sub); white-space:nowrap; flex:none }
+.sub-card-sub { display:flex; align-items:center; gap:6px; min-width:0; font-size:11px; color:var(--sub) }
+.sub-card-url { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.sub-card-err { color:var(--bad); font-size:11px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.sub-card-err[hidden] { display:none }
+
+.quota-body { border-top:1px solid rgba(255,255,255,0.035); padding:10px 12px 12px;
+  display:flex; flex-direction:column; gap:10px; min-height:0; flex:1 1 auto }
+.quota-meta { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12px }
+.quota-track { width:100%; height:8px; border-radius:999px; background:var(--control);
+  overflow:hidden; display:flex }
+.quota-free { height:100%; background:var(--good); transition:width .2s ease }
+.quota-limited { height:100%; background:var(--warn); transition:width .2s ease }
+.quota-clear-btn { height:22px; padding:0 8px; font-size:11px; border-radius:6px;
+  color:var(--warn); background:rgba(234,179,8,.08); border-color:rgba(234,179,8,.28); flex:none }
+.quota-clear-btn:hover:enabled { background:rgba(234,179,8,.16); border-color:rgba(234,179,8,.45) }
+.quota-clear-btn[hidden] { display:none }
+#quota-list { display:flex; flex-direction:column; gap:6px; overflow-y:auto; min-height:0; flex:1 1 auto }
+.quota-empty { font-size:12px; color:var(--sub) }
+.quota-row { display:flex; align-items:center; justify-content:space-between; gap:8px;
+  padding:6px 8px; border-radius:6px; background:var(--window); border:1px solid var(--line); font-size:12px }
+.quota-row-info { display:flex; flex-direction:column; gap:1px; min-width:0 }
+.quota-row-ip { font-size:12px; color:var(--text); white-space:nowrap }
+.quota-row-time { font-size:11px; color:var(--sub); white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.quota-row-x { width:22px; height:22px; flex:none; border-radius:4px; color:var(--sub); font-size:15px; line-height:1 }
+.quota-row-x:hover:enabled { color:var(--text); background:var(--control) }
+.quota-row-x[hidden] { display:none }
+
+.conn-body { border-top:1px solid rgba(255,255,255,0.035); padding:10px 12px 12px;
+  display:flex; flex-direction:column; gap:10px }
+.proxy-box { display:flex; align-items:center; justify-content:space-between; gap:8px;
+  padding:8px 10px; border-radius:8px; background:var(--window); border:1px solid var(--line) }
+.proxy-meta { display:flex; flex-direction:column; gap:2px; min-width:0 }
+.proxy-label { font-size:11px; color:var(--sub) }
+#proxy-url { font-size:12px; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.copy-btn { height:26px; padding:0 10px; font-size:11px; border-radius:6px; flex:none;
+  color:var(--text); background:var(--control); border-color:var(--line) }
+.copy-btn:hover:enabled { border-color:var(--edge) }
+.copy-btn.copied { color:var(--good); border-color:rgba(74,222,128,.35) }
+.conn-stats { display:grid; grid-template-columns:1fr 1fr; gap:8px }
+.conn-stat { padding:8px 10px; border-radius:8px; background:var(--window); border:1px solid var(--line);
+  display:flex; flex-direction:column; gap:3px; min-width:0 }
+.conn-stat-label { font-size:11px; color:var(--sub) }
+.conn-val { display:flex; align-items:center; gap:6px; font-size:12px; font-weight:500; color:var(--text) }
+.conn-val::before { content:""; width:7px; height:7px; border-radius:50%; background:var(--muted); flex:none }
+.conn-val.ok::before { background:var(--good) }
+.conn-val.bad { color:var(--bad) }
+.conn-val.bad::before { background:var(--bad) }
+
+/* Pool + subscription bar */
+.pool { display:grid; grid-template-rows:auto auto auto minmax(0,1fr); gap:8px; padding:12px 0 8px }
 .heading { position:relative; padding:0 12px; justify-content:space-between }
-#count { margin-left:8px; font-size:12px; font-weight:400; color:var(--sub) }
-.cd-all { height:22px; padding:0 8px; font-size:12px; font-weight:400; flex:none;
+.heading h2 { white-space:nowrap }
+#count { margin-left:6px; font-size:12px; font-weight:400; color:var(--sub) }
+.cd-all { height:22px; padding:0 8px; font-size:12px; font-weight:400; flex:none; white-space:nowrap;
   color:var(--warn); background:rgba(234,179,8,.08); border:1px solid rgba(234,179,8,.28); border-radius:999px }
 .cd-all:hover:enabled { background:rgba(234,179,8,.16); border-color:rgba(234,179,8,.45) }
 .cd-all[hidden] { display:none }
-.cd-pop { position:absolute; z-index:10; top:28px; left:12px; width:min(360px, calc(100% - 24px)); padding:10px;
+.cd-pop { position:absolute; z-index:20; top:34px; left:12px; width:min(360px, calc(100% - 24px)); padding:10px;
   display:flex; flex-direction:column; gap:8px; background:var(--panel); border:1px solid var(--edge);
   border-radius:8px; box-shadow:0 8px 24px rgba(0,0,0,.35) }
 .cd-pop[hidden] { display:none }
@@ -125,14 +290,63 @@ button[aria-busy=true]::before { content:""; width:12px; height:12px; border:2px
 .cd-pop-clear { height:28px; font-size:12px; color:var(--warn); border-color:rgba(234,179,8,.28);
   background:rgba(234,179,8,.08) }
 .cd-pop-clear:hover:enabled { background:rgba(234,179,8,.16); border-color:rgba(234,179,8,.45) }
-.sort { margin-left:auto; margin-right:4px; white-space:nowrap; flex:none }
-.search { padding:0 8px; height:32px; width:44%; max-width:256px; border-radius:8px;
+
+/* Active node sort button + menu */
+.sort-wrap { position:relative; margin-left:auto; flex:none }
+.sort-btn { height:30px; padding:0 9px; font-size:12px; color:var(--sub); gap:5px;
+  background:var(--control); border:1px solid var(--line); border-radius:8px; white-space:nowrap; cursor:pointer }
+.sort-btn svg { width:13px; height:13px }
+.sort-btn:hover:enabled,.sort-btn[aria-expanded=true] { color:var(--text); border-color:var(--edge) }
+.sort-btn[aria-expanded=true] { border-color:var(--accent) }
+.sort-menu { position:absolute; z-index:20; top:34px; right:0; min-width:156px; padding:4px;
+  display:flex; flex-direction:column; gap:2px; background:var(--panel); border:1px solid var(--edge);
+  border-radius:8px; box-shadow:0 8px 24px rgba(0,0,0,.4) }
+.sort-menu[hidden] { display:none }
+.sort-menu button { width:100%; height:28px; padding:0 8px; font-size:12px; border-radius:6px;
+  justify-content:space-between; color:var(--sub) }
+.sort-menu button:hover:enabled { color:var(--text); background:var(--control) }
+.sort-menu button[aria-checked=true] { color:var(--text); background:var(--control); border-color:var(--line) }
+.sort-menu button[aria-checked=true]::after { content:"✓"; font-size:11px; color:var(--accent) }
+
+.search { padding:0 8px; height:30px; width:36%; max-width:220px; min-width:116px; border-radius:8px;
   background:var(--control); color:var(--sub); border:1px solid var(--line) }
 .search:hover { background:var(--control); border-color:var(--edge) }
 .search:focus-within { border-color:var(--accent) }
 #search { font-family:inherit; font-size:12px; min-width:0; width:100%; color:var(--text);
   outline:none; background:none; border:none; padding:0 }
 #search::placeholder { color:var(--sub) }
+
+.sub-bar { display:flex; align-items:center; gap:6px; padding:0 12px; min-width:0 }
+#sub-tabs { display:flex; align-items:center; gap:4px; overflow-x:auto; min-width:0; flex:1 1 auto }
+#sub-tabs button { flex:none; height:26px; padding:0 9px; font-size:12px; border-radius:6px;
+  color:var(--sub); background:transparent; border-color:var(--line); gap:5px; max-width:190px }
+#sub-tabs button span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+#sub-tabs button:hover:enabled { color:var(--text); border-color:var(--edge) }
+#sub-tabs button[aria-selected=true] { color:var(--text); background:var(--control); border-color:var(--accent) }
+#sub-tabs button.scoped::after { content:""; width:5px; height:5px; border-radius:50%;
+  background:var(--accent); flex:none }
+.scope-context { display:none; align-items:center; gap:6px; min-width:0; margin-right:auto; font-size:12px; color:var(--sub) }
+.scope-context b { color:var(--text); font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:180px }
+.scope-context button { width:20px; height:20px; border-radius:4px; color:var(--sub); font-size:14px; line-height:1 }
+.scope-context button:hover:enabled { color:var(--text); background:var(--control) }
+.scope-switch { display:inline-flex; align-items:center; gap:2px; flex:none;
+  padding:2px; border-radius:6px; background:var(--window); border:1px solid var(--line) }
+.scope-switch[hidden] { display:none }
+.scope-label { padding:0 5px 0 6px; font-size:11px; white-space:nowrap }
+.scope-switch button { height:22px; padding:0 7px; font-size:11px; border-radius:4px; color:var(--sub) }
+.scope-switch button:hover:enabled { color:var(--text); background:var(--control) }
+.scope-switch button[aria-pressed=true] { color:var(--text); background:var(--control); border-color:var(--accent) }
+.scope-switch button:disabled { opacity:.5 }
+.sub-bar-cfg { height:26px; padding:0 8px; font-size:11px; flex:none; border-radius:6px;
+  color:var(--sub); background:var(--control); border-color:var(--line) }
+.sub-bar-cfg:hover:enabled { color:var(--text); border-color:var(--edge) }
+.sub-bar-cfg:disabled { opacity:.45 }
+.sub-bar-cfg[hidden] { display:none }
+.subs-add-btn { width:26px; height:26px; flex:none; border-radius:6px; color:var(--sub);
+  background:var(--control); border-color:var(--line) }
+.subs-add-btn svg { width:14px; height:14px }
+.subs-add-btn:hover:enabled { color:var(--text); border-color:var(--edge) }
+
 #filters { display:flex; gap:4px; padding:0 12px; overflow-x:auto }
 #filters button { flex:none; height:28px; padding:0 8px; font-size:12px; border-radius:4px; color:var(--sub) }
 #filters:has(:nth-child(11)) button:not(:first-child) { width:28px; padding:0 }
@@ -148,6 +362,11 @@ button[aria-busy=true]::before { content:""; width:12px; height:12px; border:2px
   padding:0 14px 0 12px; cursor:pointer; user-select:none; transition:background-color .12s,opacity .15s }
 .node-country { display:flex; align-items:center; gap:8px; min-width:0; height:100% }
 .node-country .node-name { flex:0 1 auto; min-width:0; line-height:20px }
+.sub-tag { display:inline-flex; align-items:center; flex:0 1 auto; min-width:0; max-width:104px;
+  padding:0 5px; height:17px; line-height:15px; border-radius:4px; font-size:11px; color:var(--sub);
+  background:rgba(255,255,255,0.035); border:1px solid var(--line);
+  overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.sub-tag[hidden] { display:none }
 .row:hover { background:var(--row-hover) }
 .row .mono { font-size:12px; line-height:20px; white-space:nowrap }
 .row .ping { white-space:nowrap; text-align:right; line-height:20px }
@@ -162,45 +381,181 @@ button[aria-busy=true]::before { content:""; width:12px; height:12px; border:2px
   color:var(--sub); opacity:0; pointer-events:none; transition:opacity .12s,background-color .12s,color .12s }
 .row:hover .cd-clear,.row:focus-within .cd-clear,.cd-clear:focus-visible { opacity:1; pointer-events:auto }
 .cd-clear:hover:enabled { background:var(--edge); color:var(--text) }
+
+/* Journal + filter chips */
 .journal { overflow:hidden }
 .journal .heading { height:40px }
-.journal button { padding:4px; margin:0 -4px; border-radius:4px }
+.journal .heading button { padding:4px; margin:0 -4px; border-radius:4px }
 #clear { font-weight:400 }
 #clear svg { width:14px }
 #toggle[aria-expanded=false] svg { transform:rotate(-90deg) }
-.journal:has(#events[hidden]) #clear { display:none }
+.journal:has(#events[hidden]) #clear,
+.journal:has(#events[hidden]) #log-filters { display:none }
+#log-filters { display:flex; align-items:center; gap:4px; padding:0 12px 8px; overflow-x:auto }
+#log-filters button { flex:none; height:24px; padding:0 8px; font-size:11px; border-radius:4px;
+  color:var(--sub); border-color:var(--line) }
+#log-filters button:hover { color:var(--text); border-color:var(--edge) }
+#log-filters button[aria-pressed=true] { color:var(--text); background:var(--control); border-color:var(--accent) }
 #events { height:109px; background:var(--panel); padding:4px 12px;
   font-size:12px; line-height:20px; overflow-wrap:anywhere }
 #events div { display:grid; grid-template-columns:64px 60px minmax(0,1fr); gap:8px }
+#events div[hidden] { display:none }
 #events time,#events b { color:var(--sub); font-weight:400 }
 #events .START,#events .HOOK,#events .XRAY.ok { color:var(--good) }
 #events .ROTATE,#events .SELECT,#events .LIMIT,#events .SKIP,#events .WARN,#events .XRAY { color:var(--warn) }
 #events .CONNECT { color:var(--text) }
 #events:empty::before,#nodes:empty::before { display:block; padding:12px; color:var(--sub); content:"Событий пока нет" }
-#nodes:empty::before { content:"Нет доступных нод" }
-#nodes.filtered:empty::before { content:"Ничего не найдено. Измените запрос или страну." }
-#toast { pointer-events:none; position:fixed; left:50%; bottom:24px; transform:translateX(-50%);
+#nodes:empty::before { content:"Нет доступных узлов" }
+#nodes.filtered:empty::before { content:"Ничего не найдено. Измените фильтр или запрос." }
+
+/* Subscriptions modal */
+.modal-backdrop { position:fixed; inset:0; z-index:50; background:rgba(10,12,16,.72);
+  display:grid; place-items:center; padding:16px }
+.modal-backdrop[hidden] { display:none }
+.modal { width:min(580px,100%); max-height:min(88dvh,760px); background:var(--panel);
+  border:1px solid var(--edge); border-radius:12px; display:grid; grid-template-rows:auto minmax(0,1fr);
+  overflow:hidden; box-shadow:0 16px 40px rgba(0,0,0,.48) }
+.modal-head { display:flex; align-items:center; justify-content:space-between; gap:12px;
+  padding:12px 16px; border-bottom:1px solid var(--line) }
+.modal-head-left { display:flex; align-items:center; gap:8px }
+.modal-close { width:28px; height:28px; border-radius:6px; color:var(--sub); font-size:18px; line-height:1 }
+.modal-close:hover:enabled { color:var(--text) }
+.modal-body { overflow:auto; padding:16px; display:flex; flex-direction:column; gap:16px }
+#subs-list { display:flex; flex-direction:column; gap:8px }
+.subs-empty { padding:14px; text-align:center; font-size:12px; color:var(--sub);
+  background:var(--window); border:1px solid var(--line); border-radius:8px }
+.sub-item { background:var(--window); border:1px solid var(--line); border-radius:8px;
+  padding:10px 12px; display:flex; flex-direction:column; gap:6px }
+.sub-item.disabled { opacity:.68 }
+.sub-item-top,.sub-item-meta { display:flex; align-items:center; gap:8px; min-width:0 }
+.sub-item-meta { justify-content:space-between }
+.sub-toggle { width:32px; height:18px; border-radius:999px; background:var(--control);
+  border:1px solid var(--edge); position:relative; flex:none; padding:0 }
+.sub-toggle::after { content:""; position:absolute; top:2px; left:2px; width:12px; height:12px;
+  border-radius:50%; background:var(--sub); transition:transform .12s,background-color .12s }
+.sub-toggle[aria-checked=true] { background:rgba(79,130,230,.22); border-color:var(--accent) }
+.sub-toggle[aria-checked=true]::after { transform:translateX(14px); background:var(--text) }
+.sub-toggle:disabled { opacity:.45 }
+.sub-item-name { font-size:13px; font-weight:600; min-width:0; overflow:hidden;
+  white-space:nowrap; text-overflow:ellipsis; flex:1 1 auto }
+.sub-item-stats { font-size:11px; color:var(--sub); white-space:nowrap; flex:none }
+.sub-item-url { font-size:11px; color:var(--sub); min-width:0; overflow:hidden;
+  white-space:nowrap; text-overflow:ellipsis; flex:1 1 auto }
+.sub-item-actions { display:flex; align-items:center; gap:4px; flex:none }
+.sub-act-btn { height:24px; padding:0 8px; font-size:11px; color:var(--sub);
+  border-color:var(--line); background:var(--panel); border-radius:6px }
+.sub-act-btn:hover:enabled { color:var(--text); border-color:var(--edge) }
+.sub-act-btn:disabled { opacity:.45 }
+.sub-item-err { font-size:11px; color:var(--bad); line-height:16px;
+  padding:4px 8px; border-radius:6px; background:rgba(229,107,111,.08);
+  border:1px solid rgba(229,107,111,.22) }
+.sub-item-err[hidden] { display:none }
+.sub-edit { margin-top:6px; padding-top:10px; border-top:1px solid var(--line);
+  display:flex; flex-direction:column; gap:10px }
+.sub-edit[hidden] { display:none }
+.sub-edit-head { display:flex; align-items:center; justify-content:space-between; gap:10px }
+.sub-edit-toggle-label { display:inline-flex; align-items:center; gap:8px; font-size:12px; color:var(--text); cursor:pointer }
+.sub-edit-grid { display:grid; grid-template-columns:1fr 1fr; gap:8px }
+.sub-edit-ua { display:flex; flex-direction:column; gap:6px }
+.sub-edit-btns { display:flex; align-items:center; justify-content:space-between; gap:8px; padding-top:2px }
+.sub-edit-btns-right { display:flex; align-items:center; gap:6px }
+.sub-add { border-top:1px solid var(--line); padding-top:14px; display:flex; flex-direction:column; gap:10px }
+.sub-add-row { display:grid; grid-template-columns:1.2fr 1fr 1fr; gap:8px }
+.sub-add-actions { display:flex; align-items:center; justify-content:flex-end; gap:8px }
+
+#toast { pointer-events:none; position:fixed; z-index:60; left:50%; bottom:24px; transform:translateX(-50%);
   background:var(--control); border:1px solid var(--edge); border-radius:8px;
   padding:8px 16px; width:max-content; max-width:92vw; transition:opacity .15s }
 #toast:empty { opacity:0 }
+
 @media(min-height:820px) { #events { height:149px } }
-@media(min-width:960px) {
-  body { grid-template-columns:minmax(440px,1fr) minmax(0,1.15fr); grid-template-rows:auto auto auto minmax(0,1fr);
-    gap:16px; padding:24px }
+
+/* Medium desktop: 2-column layout (920px..1359px) */
+@media(min-width:920px) and (max-width:1359px) {
+  body:not([data-mode=setup]) {
+    grid-template-columns:minmax(420px,1fr) minmax(0,1.15fr);
+    grid-template-rows:auto auto auto minmax(0,1fr);
+    gap:16px; padding:20px;
+  }
   header { grid-column:1/-1 }
-  .pool { grid-area:2/2/5/3 }
-  .journal { display:grid; grid-template-rows:auto minmax(0,1fr) }
-  .journal:has(#events[hidden]) { align-self:start }
-  #events { height:auto }
+  body:not([data-mode=setup]) .pool { grid-area:2/2/5/3 }
+  body:not([data-mode=setup]) .journal { display:grid; grid-template-rows:auto auto minmax(0,1fr) }
+  body:not([data-mode=setup]) .journal:has(#events[hidden]) { align-self:start }
+  body:not([data-mode=setup]) #events { height:auto }
 }
+
+/* Wide desktop: full-width 3-column layout (>= 1360px) */
+@media(min-width:1360px) {
+  body:not([data-mode=setup]) {
+    width:100%; max-width:none; height:100dvh; overflow:hidden;
+    padding:16px 20px;
+    grid-template-columns:minmax(0,1fr);
+    grid-template-rows:auto minmax(0,1fr);
+    gap:14px;
+  }
+  body:not([data-mode=setup]) #dashboard {
+    display:grid;
+    grid-template-columns:minmax(360px,430px) minmax(520px,1.45fr) minmax(360px,1fr);
+    grid-template-rows:minmax(0,1fr);
+    gap:14px;
+    min-height:0;
+    height:100%;
+  }
+  body:not([data-mode=setup]) .col-left {
+    display:flex; flex-direction:column; gap:12px;
+    min-height:0; height:100%; overflow-y:auto;
+  }
+  body:not([data-mode=setup]) .col-right {
+    display:grid; grid-template-rows:auto minmax(0,1fr); gap:12px;
+    min-height:0; height:100%;
+  }
+  body:not([data-mode=setup]) #subs-card {
+    display:flex; flex-direction:column; flex:0 0 auto;
+  }
+  body:not([data-mode=setup]) #quota-card {
+    display:flex; flex-direction:column; flex:1 1 auto; min-height:164px;
+  }
+  body:not([data-mode=setup]) #conn-card {
+    display:flex; flex-direction:column;
+  }
+  body:not([data-mode=setup]) .pool {
+    min-height:0; height:100%;
+  }
+  body:not([data-mode=setup]) .pool.no-sub-bar {
+    grid-template-rows:auto auto minmax(0,1fr);
+  }
+  body:not([data-mode=setup]) .pool.no-sub-bar #sub-bar {
+    display:none;
+  }
+  body:not([data-mode=setup]) #sub-tabs,
+  body:not([data-mode=setup]) #sub-bar-cfg,
+  body:not([data-mode=setup]) #subs-open {
+    display:none;
+  }
+  body:not([data-mode=setup]) .scope-context:not([hidden]) {
+    display:inline-flex;
+  }
+  body:not([data-mode=setup]) .journal {
+    display:grid; grid-template-rows:auto auto minmax(0,1fr);
+    min-height:0; height:100%;
+  }
+  body:not([data-mode=setup]) .journal:has(#events[hidden]) {
+    height:auto; align-self:start;
+  }
+  body:not([data-mode=setup]) #events {
+    height:auto;
+  }
+  body[data-mode=setup] { gap:16px; padding:24px }
+}
+
 @media(max-width:540px) {
-  .pool .heading:has(#cooldown-all:not([hidden])) .sort { display:none }
+  .sub-add-row,.sub-edit-grid { grid-template-columns:1fr }
+  .search { width:34%; min-width:100px }
 }
-@media(max-width:480px),(min-width:960px) and (max-width:1024px) {
+@media(max-width:480px),(min-width:920px) and (max-width:1024px) {
   header { gap:8px; flex-wrap:wrap }
   nav button { font-size:12px; gap:4px }
   .metrics { font-size:11px; gap:4px }
-  .sort { display:none }
 }
 @media(max-width:480px) {
   body { padding:8px; gap:8px }
@@ -209,9 +564,11 @@ button[aria-busy=true]::before { content:""; width:12px; height:12px; border:2px
   #hero { padding:12px }
   .identity h2 { font-size:18px }
   #ping { font-size:20px }
-  .search { width:50% }
+  .search { width:36%; min-width:96px }
+  .setup-card { padding:16px }
 }
 @media(max-width:420px) {
+  .scope-label { display:none }
   nav { grid-template-columns:1fr 1fr }
   #hop { grid-column:1/-1 }
   body { min-height:660px }
@@ -224,59 +581,238 @@ button[aria-busy=true]::before { content:""; width:12px; height:12px; border:2px
   .row { grid-template-columns:minmax(0,1fr) 5.5ch 50px; column-gap:4px }
   body { min-height:728px }
 }
-@media(prefers-reduced-motion:reduce) { *,*::before { animation:none!important; transition:none!important } }
+@media(prefers-reduced-motion:reduce) { *,*::before,*::after { animation:none!important; transition:none!important } }
 </style>
 </head>
-<body data-state="Offline">
+<body data-state="Offline" data-mode="dashboard">
 <header>
   <div class="line"><img src="/icon.svg?v=8" alt="" width="32" height="32"><h1>ExitLane</h1></div>
-  <span id="state" class="line" role="status">Offline</span>
-  <span class="line hook sub"><svg viewBox="0 0 24 24"><path d="M10 14a5 5 0 0 0 7 0l4-4a5 5 0 0 0-7-7l-2 2M14 10a5 5 0 0 0-7 0l-4 4a5 5 0 0 0 7 7l2-2"/></svg><span id="hook">—</span></span>
-  <span id="up" class="mono" title="Время работы">—</span>
+  <div class="header-meta">
+    <span id="state" class="line" role="status">Нет связи</span>
+    <span class="line hook sub"><svg viewBox="0 0 24 24"><path d="M10 14a5 5 0 0 0 7 0l4-4a5 5 0 0 0-7-7l-2 2M14 10a5 5 0 0 0-7 0l-4 4a5 5 0 0 0 7 7l2-2"/></svg><span id="hook">—</span></span>
+    <span id="up" class="mono" title="Время работы">—</span>
+    <button id="setup-stop" class="header-stop" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v10M6 5a9 9 0 1 0 12 0"/></svg><span>Остановить</span></button>
+  </div>
 </header>
-<section class="panel" id="hero" aria-label="Активная нода" title="Правый клик — отметить лимит на текущем сервере и сменить IP">
-  <div class="identity">
-    <h2 class="line"><span class="flag" id="flag">—</span><span id="country">—</span></h2>
-    <div class="line mono endpoint"><span id="ip">—</span><span id="port">—</span><button id="mark-limit" class="mark-btn" type="button" title="Отметить лимит на текущем сервере и сменить IP" aria-label="Отметить лимит на текущем сервере и сменить IP" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8v5m0 3h.01M10.3 3.9 2.4 17.5A1.8 1.8 0 0 0 4 20h16a1.8 1.8 0 0 0 1.6-2.5L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg></button></div>
-  </div>
-  <div class="latency"><div id="ping">—</div><div class="sub" id="quality">Нет связи</div><div class="cd-note" id="hero-cd" hidden></div></div>
-  <div class="metrics sub">
-    <div>Запросы<b id="requests">—</b></div>
-    <div>Ротации<b id="rotations">—</b></div>
-    <div>Живых нод<b id="alive">—</b></div>
-    <div>Последний хост<b id="host">—</b></div>
-  </div>
-</section>
-<nav aria-label="Действия">
-  <button id="hop" aria-keyshortcuts="H" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h17m-4-4 4 4-4 4m5 6H4m4-4-4 4 4 4"/></svg>Сменить IP <kbd>H</kbd></button>
-  <button id="reprobe" title="Reprobe" disabled><svg viewBox="0 0 24 24"><path d="M21 4v6h-6M3 20v-6h6M4 8a9 9 0 0 1 17 2M3 14a9 9 0 0 0 17 2"/></svg>Обновить пул</button>
-  <button id="shutdown" disabled><svg viewBox="0 0 24 24"><path d="M12 2v10M6 5a9 9 0 1 0 12 0"/></svg><span>Остановить</span></button>
-</nav>
-<section class="panel pool">
-  <div class="line heading">
-    <h2>Живые ноды<span id="count"></span></h2>
-    <button id="cooldown-all" class="cd-all" type="button" hidden aria-haspopup="dialog" aria-expanded="false" aria-controls="cooldown-pop"></button>
-    <div id="cooldown-pop" class="cd-pop" role="dialog" aria-label="Серверы в лимите" hidden>
-      <div class="cd-pop-title" id="cooldown-pop-title"></div>
-      <div class="cd-pop-list" id="cooldown-pop-list"></div>
-      <button id="cooldown-clear-all" class="cd-pop-clear" type="button">Сбросить все лимиты</button>
+
+<section id="setup-view" aria-label="Первичная настройка">
+  <div id="setup-no-xray" class="panel setup-card" hidden>
+    <div class="setup-head">
+      <div class="setup-icon warn" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 8v5m0 3h.01M10.3 3.9 2.4 17.5A1.8 1.8 0 0 0 4 20h16a1.8 1.8 0 0 0 1.6-2.5L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg></div>
+      <div>
+        <h2>Ядро xray.exe не найдено</h2>
+        <p>Для запуска локального прокси-пула требуется исполняемый файл Xray-core.</p>
+      </div>
     </div>
-    <span class="sub sort">↑ По пингу</span>
-    <label class="search">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
-      <input id="search" type="search" placeholder="Страна или порт" aria-label="Поиск по стране или порту" autocomplete="off" spellcheck="false">
+    <div class="setup-paths">
+      <span>Поместите файл в одно из расположений:</span>
+      <code>xray.exe</code>
+      <code>runtime\xray.exe</code>
+    </div>
+    <p class="setup-note">Положите <code>xray.exe</code> рядом с <code>exitlane.exe</code> или в папку <code>runtime\xray.exe</code> и перезапустите приложение.</p>
+  </div>
+
+  <form id="setup-form" class="panel setup-card" hidden novalidate>
+    <div class="setup-head">
+      <div class="setup-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></div>
+      <div>
+        <h2>Быстрый старт</h2>
+        <p>Укажите ссылку подписки или список узлов — ExitLane проверит доступность и сохранит <code>config.toml</code>.</p>
+      </div>
+    </div>
+    <label class="field">
+      <span class="field-label">Ссылка подписки или список узлов</span>
+      <textarea id="setup-url" class="textarea" rows="4" autocomplete="off" spellcheck="false" placeholder="https://example.com/sub/...&#10;или список ссылок: vless://, vmess://, trojan://, ss://"></textarea>
     </label>
-  </div>
-  <div id="filters" role="group" aria-label="Страны"></div>
-  <div id="nodes"></div>
+    <label class="field">
+      <span class="field-label">Название подписки <span class="hint">Необязательно</span></span>
+      <input id="setup-name" class="input" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="Автоопределение, если оставить пустым">
+    </label>
+    <div id="setup-msg" class="form-msg" role="alert" hidden></div>
+    <div class="setup-actions">
+      <button id="setup-submit" class="btn-primary" type="submit"><span>Добавить и запустить</span></button>
+      <button id="setup-manage" class="btn-secondary" type="button" hidden>Подписки</button>
+    </div>
+  </form>
 </section>
-<section class="panel journal">
-  <div class="line heading">
-    <button id="toggle" aria-expanded="true" aria-controls="events"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>Журнал событий</button>
-    <button id="clear" class="sub"><svg viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></svg>Очистить вид</button>
+
+<main id="dashboard">
+  <div class="col-left">
+    <section class="panel" id="hero" aria-label="Активный узел" title="Правый клик — отметить лимит и сменить IP">
+      <div class="identity">
+        <h2 class="line"><span class="flag" id="flag">—</span><span id="country">—</span></h2>
+        <div class="line mono endpoint"><span id="ip">—</span><span id="port">—</span><span id="hero-sub" class="hero-sub" hidden></span><button id="mark-limit" class="mark-btn" type="button" title="Отметить лимит и сменить IP" aria-label="Отметить лимит и сменить IP" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8v5m0 3h.01M10.3 3.9 2.4 17.5A1.8 1.8 0 0 0 4 20h16a1.8 1.8 0 0 0 1.6-2.5L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg></button></div>
+      </div>
+      <div class="latency"><div id="ping">—</div><div class="sub" id="quality">Нет связи</div><div class="cd-note" id="hero-cd" hidden></div></div>
+      <div class="metrics sub">
+        <div>Запросы<b id="requests">—</b></div>
+        <div>Ротации<b id="rotations">—</b></div>
+        <div>Узлы<b id="alive">—</b></div>
+        <div>Последний хост<b id="host">—</b></div>
+      </div>
+    </section>
+
+    <nav aria-label="Действия">
+      <button id="hop" aria-keyshortcuts="H" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h17m-4-4 4 4-4 4m5 6H4m4-4-4 4 4 4"/></svg>Сменить IP <kbd>H</kbd></button>
+      <button id="reprobe" title="Перепроверить доступность узлов" disabled><svg viewBox="0 0 24 24"><path d="M21 4v6h-6M3 20v-6h6M4 8a9 9 0 0 1 17 2M3 14a9 9 0 0 0 17 2"/></svg>Обновить пул</button>
+      <button id="shutdown" disabled><svg viewBox="0 0 24 24"><path d="M12 2v10M6 5a9 9 0 1 0 12 0"/></svg><span>Остановить</span></button>
+    </nav>
+
+    <section class="panel" id="subs-card" aria-label="Подписки">
+      <div class="card-head">
+        <h2>Подписки<span id="subs-card-count" class="sub"></span></h2>
+        <div class="card-head-actions">
+          <button id="subs-card-all" class="card-btn" type="button" hidden>Все</button>
+          <button id="subs-card-add" class="card-btn" type="button">+ Добавить</button>
+        </div>
+      </div>
+      <div id="subs-card-list"></div>
+    </section>
+
+    <section class="panel" id="quota-card" aria-label="Квота и лимиты">
+      <div class="card-head">
+        <h2>Квота и лимиты</h2>
+        <span id="utc-reset" class="mono sub" title="До сброса суточных лимитов 00:00 UTC">00:00 UTC · —</span>
+      </div>
+      <div class="quota-body">
+        <div class="quota-meta">
+          <span id="quota-summary" class="sub">Нет данных</span>
+          <button id="quota-clear-all" class="quota-clear-btn" type="button" hidden>Сбросить все</button>
+        </div>
+        <div class="quota-track" aria-hidden="true">
+          <div id="quota-free" class="quota-free" style="width:0%"></div>
+          <div id="quota-limited" class="quota-limited" style="width:0%"></div>
+        </div>
+        <div id="quota-list"></div>
+      </div>
+    </section>
   </div>
-  <div id="events" tabindex="0" aria-label="События"></div>
-</section>
+
+  <section class="panel pool" id="pool-panel">
+    <div class="line heading">
+      <h2>Доступные узлы<span id="count"></span></h2>
+      <button id="cooldown-all" class="cd-all" type="button" hidden aria-haspopup="dialog" aria-expanded="false" aria-controls="cooldown-pop"></button>
+      <div id="cooldown-pop" class="cd-pop" role="dialog" aria-label="Узлы в лимите" hidden>
+        <div class="cd-pop-title" id="cooldown-pop-title"></div>
+        <div class="cd-pop-list" id="cooldown-pop-list"></div>
+        <button id="cooldown-clear-all" class="cd-pop-clear" type="button">Сбросить все лимиты</button>
+      </div>
+      <div class="sort-wrap">
+        <button id="sort-btn" class="sort-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="sort-menu" title="Сортировка списка узлов">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h11M4 12h8M4 18h5M17 6v12m0 0-3-3m3 3 3-3"/></svg>
+          <span id="sort-label">Пинг ↑</span>
+        </button>
+        <div id="sort-menu" class="sort-menu" role="menu" aria-label="Сортировка узлов" hidden></div>
+      </div>
+      <label class="search">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+        <input id="search" type="search" placeholder="Страна, порт, подписка" aria-label="Поиск по стране, порту или подписке" autocomplete="off" spellcheck="false">
+      </label>
+    </div>
+    <div class="sub-bar" id="sub-bar">
+      <div id="sub-tabs" role="tablist" aria-label="Подписки"></div>
+      <div id="scope-context" class="scope-context" hidden>
+        <span>Подписка:</span>
+        <b id="scope-context-name"></b>
+        <button id="scope-context-clear" type="button" title="Показать все подписки" aria-label="Показать все подписки">×</button>
+      </div>
+      <div id="scope-switch" class="scope-switch" role="group" aria-label="Область ротации" hidden>
+        <span class="scope-label sub">Ротация:</span>
+        <button id="scope-only" type="button" aria-pressed="false">Текущая</button>
+        <button id="scope-all" type="button" aria-pressed="false">Все</button>
+      </div>
+      <button id="sub-bar-cfg" class="sub-bar-cfg" type="button" hidden>Настроить</button>
+      <button id="subs-open" class="subs-add-btn" type="button" title="Управление подписками" aria-label="Управление подписками" aria-haspopup="dialog" aria-controls="subs-modal">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+    </div>
+    <div id="filters" role="group" aria-label="Страны"></div>
+    <div id="nodes"></div>
+  </section>
+
+  <div class="col-right">
+    <section class="panel" id="conn-card" aria-label="Подключение">
+      <div class="card-head">
+        <h2>Подключение</h2>
+      </div>
+      <div class="conn-body">
+        <div class="proxy-box">
+          <div class="proxy-meta">
+            <span class="proxy-label">Локальный прокси</span>
+            <code id="proxy-url" class="mono">—</code>
+          </div>
+          <button id="copy-proxy" class="copy-btn" type="button" disabled>Копировать</button>
+        </div>
+        <div class="conn-stats">
+          <div class="conn-stat">
+            <span class="conn-stat-label">Хук OpenCode</span>
+            <span id="conn-hook" class="conn-val">—</span>
+          </div>
+          <div class="conn-stat">
+            <span class="conn-stat-label">Ядро Xray</span>
+            <span id="conn-xray" class="conn-val">—</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel journal">
+      <div class="line heading">
+        <button id="toggle" aria-expanded="true" aria-controls="events"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>Журнал событий</button>
+        <button id="clear" class="sub"><svg viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></svg>Очистить</button>
+      </div>
+      <div id="log-filters" role="group" aria-label="Фильтр журнала">
+        <button type="button" data-log-filter="all" aria-pressed="true">Все</button>
+        <button type="button" data-log-filter="limits" aria-pressed="false">Лимиты</button>
+        <button type="button" data-log-filter="rotations" aria-pressed="false">Ротации</button>
+        <button type="button" data-log-filter="errors" aria-pressed="false">Ошибки</button>
+      </div>
+      <div id="events" tabindex="0" aria-label="События"></div>
+    </section>
+  </div>
+</main>
+
+<div id="subs-backdrop" class="modal-backdrop" hidden>
+  <div id="subs-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="subs-modal-title">
+    <div class="modal-head">
+      <div class="modal-head-left">
+        <h2 id="subs-modal-title">Подписки</h2>
+        <span id="subs-modal-status" class="sub"></span>
+      </div>
+      <button id="subs-close" class="modal-close" type="button" aria-label="Закрыть">×</button>
+    </div>
+    <div class="modal-body">
+      <div id="subs-list"></div>
+      <form id="sub-add-form" class="sub-add" novalidate>
+        <h3>Добавить подписку</h3>
+        <label class="field">
+          <span class="field-label">Ссылка подписки или список узлов</span>
+          <textarea id="add-sub-url" class="textarea" rows="3" autocomplete="off" spellcheck="false" placeholder="https://example.com/sub/... или vless://, vmess://, trojan://, ss://"></textarea>
+        </label>
+        <div class="sub-add-row">
+          <label class="field">
+            <span class="field-label">Название <span class="hint">Необязательно</span></span>
+            <input id="add-sub-name" class="input" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="Автоопределение">
+          </label>
+          <label class="field">
+            <span class="field-label">Порог задержки (мс)</span>
+            <input id="add-sub-latency" class="input" type="number" min="1" max="60000" step="50" autocomplete="off" placeholder="Авто (500)">
+          </label>
+          <label class="field">
+            <span class="field-label">Лимит слотов</span>
+            <input id="add-sub-max-nodes" class="input" type="number" min="1" max="65535" step="1" autocomplete="off" placeholder="Авто">
+          </label>
+        </div>
+        <div class="field-hint">По умолчанию 500 мс (для каскадов 1500+). Пустой лимит слотов — автоматическое распределение.</div>
+        <div id="add-sub-msg" class="form-msg" role="alert" hidden></div>
+        <div class="sub-add-actions">
+          <button id="add-sub-submit" class="btn-primary" type="submit"><span>Добавить подписку</span></button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
 <div role="status" id="toast"></div>
 <script>
 'use strict';
@@ -298,6 +834,33 @@ const regions = typeof Intl.DisplayNames === 'function' && new Intl.DisplayNames
 const code = value => /^[a-z]{2}$/i.test(value) ? value.toUpperCase() : '—';
 const nameOf = cc => countries[cc] || (cc !== '—' && regions && regions.of(cc)) || '—';
 const number = n => Number.isSafeInteger(n) && n >= 0 ? n : '—';
+
+const SORT_STORAGE_KEY = 'exitlane.sortMode';
+const SORT_MODES = [
+  { id: 'ping_asc', label: 'Пинг ↑' },
+  { id: 'ping_desc', label: 'Пинг ↓' },
+  { id: 'country', label: 'Страна А–Я' },
+  { id: 'subscription', label: 'Подписка' },
+  { id: 'port_asc', label: 'Порт ↑' }
+];
+const SORT_IDS = new Set(SORT_MODES.map(m => m.id));
+const UA_PRESETS = [
+  { value: 'auto', label: 'Авто' },
+  { value: 'Happ/4.8.17', label: 'Happ' },
+  { value: 'v2rayN/7.0', label: 'v2rayN' },
+  { value: 'custom', label: 'Свой' }
+];
+function loadSortMode() {
+  try {
+    const saved = localStorage.getItem(SORT_STORAGE_KEY);
+    if (saved && SORT_IDS.has(saved)) return saved;
+  } catch {}
+  return 'ping_asc';
+}
+function saveSortMode(mode) {
+  try { localStorage.setItem(SORT_STORAGE_KEY, mode); } catch {}
+}
+
 function mask(value) {
   const v4 = /^(\d{1,3})\.[*x\d]{1,3}\.[*x\d]{1,3}\.(\d{1,3})$/.exec(value);
   if (v4) return `${v4[1]}.*.*.${v4[2]}`;
@@ -343,7 +906,7 @@ function setFlag(el, value) {
 function ping(el,ms) {
   const level = ms < 150 ? 'fast' : ms < 350 ? 'medium' : 'slow';
   for (const name of ['fast','medium','slow']) el.classList.toggle(name, name === level);
-  text(el, `${number(ms)} ms`);
+  text(el, `${number(ms)} мс`);
   return level;
 }
 function uptime(seconds) {
@@ -355,6 +918,12 @@ function fmtDuration(seconds) {
   if (seconds < 60) return '<1м';
   const h = Math.floor(seconds/3600), m = Math.floor(seconds%3600/60);
   return h > 0 ? `${h}ч ${m}м` : `${m}м`;
+}
+function updateUtcCountdown() {
+  const now = new Date();
+  const nextUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0);
+  const rem = Math.max(0, Math.floor((nextUtc - now.getTime()) / 1000));
+  text($('utc-reset'), `00:00 UTC · ${uptime(rem)}`);
 }
 const REASONS = {utc_midnight:'00:00 UTC',retry_after:'по ответу',default:'по умолчанию',manual:'вручную'};
 function clockTime(unix) {
@@ -384,29 +953,169 @@ function limitItemText(limit) {
   const from = clockTime(limit.triggered_at_unix), reset = clockTime(limit.until_unix);
   return `${limitWho(limit)} · ${from ? `с ${from}, ` : ''}сброс${reset ? ` в ${reset}` : ''}`;
 }
-let statusData = null, pool = [], poolSignature = '', filter = '', busy = '', stopped = false;
-let confirmTimer, toastTimer, pollTimer = null, revision = 0, polling = false, pendingRefresh = false;
+function normalizeSourceInput(raw) {
+  return String(raw || '').replace(/\r\n?/g, '\n').split('\n').map(l => l.trim()).filter(Boolean).join('\n');
+}
+function parseOptionalInt(raw, min, max) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return { ok: true, value: null };
+  if (!/^\d+$/.test(trimmed)) return { ok: false, value: null };
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) return { ok: false, value: null };
+  return { ok: true, value: parsed };
+}
+function uaLabelShort(ua) {
+  if (!ua) return '';
+  if (ua === 'Happ/4.8.17') return 'Happ';
+  if (ua === 'v2rayN/7.0') return 'v2rayN';
+  return ua.length > 14 ? ua.slice(0, 14) + '…' : ua;
+}
+function apiErrorText(err, fallback) {
+  const status = err?.status;
+  if (status === 409) return 'Операция уже выполняется (обновление пула). Повторите позже.';
+  if (status === 400) return 'Проверьте параметры подписки или формат ссылки.';
+  if (status === 404) return 'Подписка не найдена.';
+  if (status === 500 || status === 503) return 'Ошибка сохранения конфигурации или запуска пула.';
+  return fallback;
+}
+
+let statusData = null, pool = [], poolSignature = '', subsData = [], subsSignature = '';
+let filter = '', subFilter = '', sortMode = loadSortMode(), logFilter = 'all';
+let busy = '', subsBusy = '', stopped = false;
+let subsModalOpen = false, editingSubId = null, deleteConfirmId = null, deleteConfirmTimer = null;
+let confirmTimer, toastTimer, copyTimer, pollTimer = null, utcTimer = null;
+let revision = 0, polling = false, pendingRefresh = false;
+
+function compareNodes(a, b) {
+  const cdDiff = (a.cooldown_remaining_secs > 0 ? 1 : 0) - (b.cooldown_remaining_secs > 0 ? 1 : 0);
+  if (cdDiff !== 0) return cdDiff;
+  if (sortMode === 'ping_desc') {
+    return b.latency_ms - a.latency_ms || a.port - b.port;
+  }
+  if (sortMode === 'country') {
+    const ca = nameOf(code(a.country)), cb = nameOf(code(b.country));
+    return ca.localeCompare(cb, 'ru', { sensitivity: 'base' }) || a.latency_ms - b.latency_ms || a.port - b.port;
+  }
+  if (sortMode === 'subscription') {
+    const sa = a.subscription_name || '', sb = b.subscription_name || '';
+    return sa.localeCompare(sb, 'ru', { sensitivity: 'base' }) || a.latency_ms - b.latency_ms || a.port - b.port;
+  }
+  if (sortMode === 'port_asc') {
+    return a.port - b.port;
+  }
+  return a.latency_ms - b.latency_ms || a.port - b.port;
+}
+
+function setSortMenu(open) {
+  $('sort-menu').hidden = !open;
+  $('sort-btn').setAttribute('aria-expanded', String(open));
+}
+function drawSortControls() {
+  const active = SORT_MODES.find(m => m.id === sortMode) || SORT_MODES[0];
+  text($('sort-label'), active.label);
+  const menu = $('sort-menu');
+  if (!menu.childElementCount) {
+    for (const mode of SORT_MODES) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.setAttribute('role', 'menuitemradio');
+      btn.dataset.sortId = mode.id;
+      text(btn, mode.label);
+      btn.onclick = () => {
+        if (sortMode !== mode.id) {
+          sortMode = mode.id;
+          saveSortMode(sortMode);
+          $('nodes').scrollTop = 0;
+          drawSortControls();
+          drawPool();
+        }
+        setSortMenu(false);
+      };
+      menu.append(btn);
+    }
+  }
+  for (const btn of menu.children) {
+    btn.setAttribute('aria-checked', String(btn.dataset.sortId === sortMode));
+  }
+}
+
 function toast(message,error = false) {
   clearTimeout(toastTimer);
   $('toast').classList.toggle('error',error);
   text($('toast'),message);
   toastTimer = setTimeout(() => text($('toast'),''),3200);
 }
+function setFormMsg(el, message, info = false) {
+  el.classList.toggle('info', info);
+  el.hidden = !message;
+  text(el, message || '');
+}
+function setDisabled(el, value) {
+  if (el && el.disabled !== value) el.disabled = value;
+}
+function isLocked() {
+  return !!busy || !!subsBusy;
+}
 function controls() {
-  const xrayDown = !!statusData && statusData.xray_alive === false;
+  const setup = !!statusData && statusData.setup_required === true;
+  const xrayDown = !!statusData && !setup && statusData.xray_alive === false;
   const rotating = statusData?.rotating || busy === 'hop' || busy === 'select';
-  const state = !statusData ? 'Offline' : xrayDown ? 'XrayDown' : rotating ? 'Rotating' : 'Active';
+  const state = !statusData ? 'Offline' : setup ? 'Setup' : xrayDown ? 'XrayDown' : rotating ? 'Rotating' : 'Active';
+  const stateLabels = {
+    Offline: 'Нет связи',
+    Setup: 'Настройка',
+    XrayDown: 'Xray остановлен',
+    Rotating: 'Смена IP',
+    Active: 'Активен'
+  };
   if (document.body.dataset.state !== state) document.body.dataset.state = state;
-  text($('state'), xrayDown ? 'Xray остановлен' : state);
+  text($('state'), stateLabels[state]);
+  const locked = isLocked();
   for (const button of document.querySelectorAll('nav button')) {
-    const blockedByXray = xrayDown && button.id !== 'shutdown';
-    button.disabled = !statusData || !!busy || !!statusData.rotating || blockedByXray;
+    const blockedByState = (xrayDown || setup) && button.id !== 'shutdown';
+    setDisabled(button, !statusData || locked || !!statusData.rotating || blockedByState);
     button.setAttribute('aria-busy',String(button.id === busy));
   }
-  $('cooldown-all').disabled = !statusData || !!busy || !!statusData.rotating;
-  $('mark-limit').disabled = !statusData || !statusData.active_port || !!busy || !!statusData.rotating || xrayDown;
-  $('cooldown-clear-all').disabled = !statusData || !!busy || !!statusData.rotating;
-  $('nodes').inert = !!busy || !!statusData?.rotating || !statusData || xrayDown;
+  setDisabled($('setup-stop'), !statusData || locked);
+  $('setup-stop').setAttribute('aria-busy', String(busy === 'shutdown'));
+  setDisabled($('cooldown-all'), !statusData || locked || !!statusData.rotating);
+  setDisabled($('mark-limit'), !statusData || !statusData.active_port || locked || !!statusData.rotating || xrayDown || setup);
+  setDisabled($('cooldown-clear-all'), !statusData || locked || !!statusData.rotating);
+  setDisabled($('quota-clear-all'), !statusData || locked || !!statusData.rotating);
+  $('nodes').inert = locked || !!statusData?.rotating || !statusData || xrayDown || setup;
+  setDisabled($('subs-open'), !statusData || locked);
+  setDisabled($('subs-card-add'), !statusData || locked);
+  setDisabled($('sub-bar-cfg'), !statusData || locked);
+  setDisabled($('copy-proxy'), !statusData || !Number.isSafeInteger(statusData.proxy_port) || statusData.proxy_port <= 0);
+  const scopeDisabled = !statusData || locked || !!statusData.rotating || xrayDown || setup;
+  setDisabled($('scope-only'), scopeDisabled);
+  setDisabled($('scope-all'), scopeDisabled);
+  const setupBusy = subsBusy === 'setup-add';
+  setDisabled($('setup-url'), setupBusy || locked);
+  setDisabled($('setup-name'), setupBusy || locked);
+  setDisabled($('setup-submit'), !statusData || locked);
+  $('setup-submit').setAttribute('aria-busy', String(setupBusy));
+  text($('setup-submit').firstElementChild, setupBusy ? 'Загрузка и проверка узлов…' : 'Добавить и запустить');
+  setDisabled($('setup-manage'), !statusData || locked);
+  const modalAddBusy = subsBusy === 'modal-add';
+  setDisabled($('add-sub-url'), locked);
+  setDisabled($('add-sub-name'), locked);
+  setDisabled($('add-sub-latency'), locked);
+  setDisabled($('add-sub-max-nodes'), locked);
+  setDisabled($('add-sub-submit'), !statusData || locked);
+  $('add-sub-submit').setAttribute('aria-busy', String(modalAddBusy));
+  text($('add-sub-submit').firstElementChild, modalAddBusy ? 'Загрузка и проверка узлов…' : 'Добавить подписку');
+  setDisabled($('subs-close'), !!subsBusy);
+  text($('subs-modal-status'), subsBusy ? 'Обновление пула…' : '');
+  for (const el of $('subs-list').querySelectorAll('button, input, select, textarea')) {
+    setDisabled(el, locked);
+  }
+  for (const el of $('subs-card-list').querySelectorAll('button')) {
+    setDisabled(el, locked);
+  }
+  for (const el of $('quota-list').querySelectorAll('button')) {
+    setDisabled(el, locked || !statusData || !!statusData.rotating);
+  }
 }
 function setCooldownPop(open) {
   const pop = $('cooldown-pop');
@@ -418,12 +1127,12 @@ function drawCooldownPop(limits) {
   const signature = JSON.stringify(limits);
   if (pop.dataset.sig === signature) return;
   pop.dataset.sig = signature;
-  text($('cooldown-pop-title'), `Сохранённые лимиты: ${limits.length}`);
+  text($('cooldown-pop-title'), `Узлы в лимите: ${limits.length}`);
   list.replaceChildren();
   if (!limits.length) {
     const empty = document.createElement('div');
     empty.className = 'cd-pop-empty';
-    text(empty, 'Нет серверов в лимите');
+    text(empty, 'Нет узлов в лимите');
     list.append(empty);
     return;
   }
@@ -441,17 +1150,278 @@ function drawCooldownPop(limits) {
     list.append(row);
   }
 }
-function render(st,nodes) {
+
+function drawConnectionCard(st) {
+  const port = Number.isSafeInteger(st?.proxy_port) && st.proxy_port > 0 ? st.proxy_port : 0;
+  text($('proxy-url'), port ? `http://127.0.0.1:${port}` : '—');
+  const hookEl = $('conn-hook');
+  hookEl.classList.toggle('ok', !!st && !!st.hooked);
+  hookEl.classList.toggle('bad', false);
+  text(hookEl, st ? (st.hooked ? 'Активен' : 'Отключён') : '—');
+  const xrayEl = $('conn-xray');
+  const xrayRunning = !!st && !st.setup_required && st.xray_alive !== false;
+  const xrayStopped = !!st && (st.setup_required || st.xray_alive === false);
+  xrayEl.classList.toggle('ok', xrayRunning);
+  xrayEl.classList.toggle('bad', xrayStopped);
+  text(xrayEl, st ? (xrayRunning ? 'Работает' : 'Остановлено') : '—');
+}
+
+function drawSubsCard() {
+  const list = $('subs-card-list');
+  text($('subs-card-count'), subsData.length ? `(${subsData.length})` : '');
+  $('subs-card-all').hidden = !subFilter;
+  if (!subsData.length) {
+    if (!list.firstChild || !list.firstChild.classList.contains('subs-empty')) {
+      list.replaceChildren();
+      const empty = document.createElement('div');
+      empty.className = 'subs-empty';
+      empty.style.border = 'none';
+      empty.style.background = 'transparent';
+      text(empty, 'Подписок пока нет');
+      list.append(empty);
+    }
+    return;
+  }
+  const counts = new Map();
+  for (const n of pool) counts.set(n.subscription_id, (counts.get(n.subscription_id) || 0) + 1);
+  const activeScope = statusData?.active_scope || null;
+  const existing = new Map();
+  for (const child of Array.from(list.children)) {
+    if (child.dataset.cardSubId) existing.set(child.dataset.cardSubId, child);
+    else child.remove();
+  }
+  const locked = isLocked();
+  subsData.forEach((sub, idx) => {
+    let row = existing.get(sub.id);
+    existing.delete(sub.id);
+    if (!row) {
+      row = document.createElement('div');
+      row.className = 'sub-card-row';
+      row.dataset.cardSubId = sub.id;
+
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'sub-toggle';
+      toggle.setAttribute('role', 'switch');
+
+      const main = document.createElement('div');
+      main.className = 'sub-card-main';
+      main.setAttribute('role', 'button');
+      main.tabIndex = 0;
+
+      const top = document.createElement('div');
+      top.className = 'sub-card-top';
+      const nameEl = document.createElement('span');
+      nameEl.className = 'sub-card-name';
+      const scopeDot = document.createElement('span');
+      scopeDot.className = 'sub-card-scope';
+      scopeDot.title = 'Активная область ротации';
+      scopeDot.hidden = true;
+      const countEl = document.createElement('span');
+      countEl.className = 'mono sub-card-count';
+      top.append(nameEl, scopeDot, countEl);
+
+      const subLine = document.createElement('div');
+      subLine.className = 'sub-card-sub';
+      const urlEl = document.createElement('span');
+      urlEl.className = 'mono sub-card-url';
+      const errEl = document.createElement('span');
+      errEl.className = 'sub-card-err';
+      errEl.hidden = true;
+      subLine.append(urlEl, errEl);
+
+      main.append(top, subLine);
+
+      const cfgBtn = document.createElement('button');
+      cfgBtn.type = 'button';
+      cfgBtn.className = 'sub-act-btn';
+      text(cfgBtn, 'Настроить');
+
+      row.append(toggle, main, cfgBtn);
+      row._toggle = toggle;
+      row._main = main;
+      row._name = nameEl;
+      row._scopeDot = scopeDot;
+      row._count = countEl;
+      row._url = urlEl;
+      row._err = errEl;
+      row._cfgBtn = cfgBtn;
+    }
+
+    row.classList.toggle('disabled', !sub.enabled);
+    row.setAttribute('aria-selected', String(sub.id === subFilter));
+    row._toggle.setAttribute('aria-checked', String(!!sub.enabled));
+    row._toggle.title = sub.enabled ? 'Выключить подписку' : 'Включить подписку';
+    row._toggle.setAttribute('aria-label', `${sub.enabled ? 'Выключить' : 'Включить'} ${sub.name}`);
+    setDisabled(row._toggle, locked);
+    row._toggle.onclick = e => {
+      e.stopPropagation();
+      updateSubscription(sub.id, { enabled: !sub.enabled }, row._toggle);
+    };
+
+    const selectSub = () => {
+      if (!sub.enabled) return;
+      subFilter = subFilter === sub.id ? '' : sub.id;
+      $('nodes').scrollTop = 0;
+      drawPool();
+    };
+    row._main.onclick = selectSub;
+    row._main.onkeydown = e => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault();
+      selectSub();
+    };
+
+    text(row._name, sub.name);
+    row._name.title = sub.name;
+    row._scopeDot.hidden = activeScope !== sub.id;
+    const alive = counts.has(sub.id) ? counts.get(sub.id) : number(sub.alive_nodes);
+    text(row._count, `${alive}/${number(sub.total_nodes)}`);
+    text(row._url, sub.url_masked || '***');
+    row._url.title = sub.url_masked || '';
+    const errText = typeof sub.last_error === 'string' && sub.last_error.trim() ? sub.last_error.trim() : '';
+    row._err.hidden = !errText;
+    if (errText) {
+      text(row._err, `· ${errText}`);
+      row._err.title = errText;
+    } else {
+      row._err.removeAttribute('title');
+    }
+
+    setDisabled(row._cfgBtn, locked);
+    row._cfgBtn.onclick = e => {
+      e.stopPropagation();
+      openSubsModal(sub.id);
+    };
+
+    if (list.children[idx] !== row) list.insertBefore(row, list.children[idx] || null);
+  });
+  existing.forEach(el => el.remove());
+}
+
+function drawQuotaCard(st) {
+  const limits = Array.isArray(st?.cooldowns) ? st.cooldowns : [];
+  const total = pool.length;
+  const inPoolLimited = pool.filter(n => Number.isSafeInteger(n.cooldown_remaining_secs) && n.cooldown_remaining_secs > 0).length;
+  const free = Math.max(0, total - inPoolLimited);
+  const freePct = total > 0 ? Math.round((free / total) * 100) : 0;
+  const limitedPct = total > 0 ? Math.max(0, 100 - freePct) : 0;
+
+  $('quota-free').style.width = `${freePct}%`;
+  $('quota-limited').style.width = `${limitedPct}%`;
+
+  if (!st) {
+    text($('quota-summary'), 'Нет связи');
+  } else if (total === 0) {
+    text($('quota-summary'), 'Нет доступных узлов');
+  } else if (inPoolLimited === 0 && limits.length === 0) {
+    text($('quota-summary'), `Свободно: ${free} из ${total} (100%)`);
+  } else {
+    text($('quota-summary'), `Свободно: ${free} из ${total} · В лимите: ${Math.max(inPoolLimited, limits.length)}`);
+  }
+
+  $('quota-clear-all').hidden = limits.length === 0;
+  const list = $('quota-list');
+  const sig = JSON.stringify({ limits, ports: pool.map(n => [n.ip_masked, n.port, n.cooldown_remaining_secs > 0]) });
+  if (list.dataset.sig === sig) return;
+  list.dataset.sig = sig;
+  list.replaceChildren();
+  if (!limits.length) {
+    const empty = document.createElement('div');
+    empty.className = 'quota-empty';
+    text(empty, 'Активных лимитов нет');
+    list.append(empty);
+    return;
+  }
+  const portByIp = new Map();
+  for (const n of pool) {
+    if (n.cooldown_remaining_secs > 0 && !portByIp.has(n.ip_masked)) portByIp.set(n.ip_masked, n.port);
+  }
+  const locked = isLocked() || !st || !!st.rotating;
+  for (const limit of limits) {
+    const row = document.createElement('div');
+    row.className = 'quota-row';
+    const info = document.createElement('div');
+    info.className = 'quota-row-info';
+    const ipEl = document.createElement('span');
+    ipEl.className = 'mono quota-row-ip';
+    text(ipEl, limitWho(limit));
+    const timeEl = document.createElement('span');
+    timeEl.className = 'quota-row-time';
+    const rem = fmtDuration(limit.remaining_secs);
+    text(timeEl, `${limitWhen(limit)} · ${rem}`);
+    timeEl.title = limitItemText(limit);
+    info.append(ipEl, timeEl);
+
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'quota-row-x';
+    clearBtn.textContent = '×';
+    clearBtn.title = 'Сбросить лимит';
+    clearBtn.setAttribute('aria-label', `Сбросить лимит ${limitWho(limit)}`);
+    const port = portByIp.get(limit.ip_masked);
+    if (port) {
+      setDisabled(clearBtn, locked);
+      clearBtn.onclick = () => act('cooldown-clear', port);
+    } else {
+      clearBtn.hidden = true;
+    }
+    row.append(info, clearBtn);
+    list.append(row);
+  }
+}
+
+function updateSetupView(st) {
+  const nextMode = st && st.setup_required === true ? 'setup' : 'dashboard';
+  const prevMode = document.body.dataset.mode;
+  if (prevMode !== nextMode) {
+    document.body.dataset.mode = nextMode;
+    if (prevMode === 'setup' && nextMode === 'dashboard') {
+      document.body.classList.add('entering');
+      setTimeout(() => document.body.classList.remove('entering'), 240);
+    }
+  }
+  if (nextMode !== 'setup') return;
+  const xrayOk = st.xray_found !== false;
+  $('setup-no-xray').hidden = xrayOk;
+  $('setup-form').hidden = !xrayOk;
+  const hasExisting = subsData.length > 0;
+  $('setup-manage').hidden = !hasExisting;
+  if (hasExisting) text($('setup-manage'), `Подписки (${subsData.length})`);
+}
+
+function render(st,nodes,subs) {
   statusData = st;
+  if (Array.isArray(subs)) {
+    const subSig = JSON.stringify(subs);
+    if (subSig !== subsSignature) {
+      subsSignature = subSig;
+      subsData = subs;
+      if (subsModalOpen) drawSubsModal();
+    }
+  }
+  updateSetupView(st);
   const cc = code(st?.country);
   setFlag($('flag'), cc);
   text($('country'), st ? nameOf(cc) : 'Нет подключения');
-  text($('hook'), st ? st.hooked ? 'Hooked' : 'Unhooked' : '—');
+  text($('hook'), st ? st.hooked ? 'Хук активен' : 'Хук отключён' : '—');
   text($('up'), st ? uptime(st.uptime_secs) : '—');
   text($('ip'), st ? mask(st.ip_masked) : '—');
   text($('port'), st ? ':'+number(st.active_port ?? nodes.find(n=>n.active)?.port) : '');
+  const showHeroSub = !!st && !st.setup_required && subsData.length > 1 && !!st.active_subscription_name;
+  $('hero-sub').hidden = !showHeroSub;
+  if (showHeroSub) {
+    text($('hero-sub'), st.active_subscription_name);
+    $('hero-sub').title = `Подписка: ${st.active_subscription_name}`;
+  } else {
+    $('hero-sub').removeAttribute('title');
+  }
   if (st) {
-    if (st.xray_alive === false) {
+    if (st.setup_required) {
+      $('ping').className = '';
+      text($('ping'),'—');
+      text($('quality'), st.xray_found === false ? 'Ядро xray.exe не найдено' : 'Требуется настройка');
+    } else if (st.xray_alive === false) {
       $('ping').className = 'slow';
       text($('ping'),'—');
       text($('quality'),'Xray остановлен');
@@ -481,8 +1451,8 @@ function render(st,nodes) {
   cdAll.hidden = cdNodes <= 0;
   if (cdNodes > 0) {
     text(cdAll, `В лимите: ${cdNodes}`);
-    cdAll.title = limits.length ? limits.map(limitItemText).join('\n') : 'Сохранённые лимиты по серверам';
-    cdAll.setAttribute('aria-label', `Серверы в лимите: ${cdNodes}. Нажмите, чтобы открыть список`);
+    cdAll.title = limits.length ? limits.map(limitItemText).join('\n') : 'Узлы в лимите';
+    cdAll.setAttribute('aria-label', `Узлы в лимите: ${cdNodes}. Нажмите, чтобы открыть список`);
     drawCooldownPop(limits);
   } else {
     cdAll.removeAttribute('title');
@@ -493,15 +1463,15 @@ function render(st,nodes) {
   text($('rotations'),number(st?.rotations));
   text($('alive'),number(st?.alive_nodes));
   text($('host'),host(st?.last_host));
-  controls();
-  nodes.sort((a,b) => (a.cooldown_remaining_secs>0)-(b.cooldown_remaining_secs>0)
-    || a.latency_ms-b.latency_ms || a.port-b.port);
-  const signature = JSON.stringify(nodes);
+  drawConnectionCard(st);
+  const signature = JSON.stringify({ nodes, subs: subsData, scope: st?.active_scope ?? null });
   if (signature !== poolSignature) {
     poolSignature = signature;
     pool = nodes;
     drawPool();
   }
+  drawQuotaCard(st);
+  controls();
 }
 
 function reconcile(parent,items,keyOf,update) {
@@ -521,21 +1491,68 @@ function reconcile(parent,items,keyOf,update) {
   parent.scrollTop = top;
   parent.scrollLeft = left;
 }
+
+function drawSubBar() {
+  const enabledSubs = subsData.filter(s => s.enabled);
+  if (subFilter && !enabledSubs.some(s => s.id === subFilter)) subFilter = '';
+  const counts = new Map();
+  for (const n of pool) counts.set(n.subscription_id, (counts.get(n.subscription_id) || 0) + 1);
+  const tabs = [
+    { id: '', name: 'Все', count: pool.length },
+    ...enabledSubs.map(s => ({ id: s.id, name: s.name, count: counts.get(s.id) || 0 }))
+  ];
+  const activeScope = statusData?.active_scope || null;
+  reconcile($('sub-tabs'), tabs, t => t.id, (el, t) => {
+    if (!el.firstChild) {
+      el.type = 'button';
+      el.setAttribute('role', 'tab');
+      el.append(document.createElement('span'));
+    }
+    text(el.firstChild, `${t.name} (${t.count})`);
+    el.setAttribute('aria-selected', String(t.id === subFilter));
+    const isScoped = !!t.id && activeScope === t.id;
+    el.classList.toggle('scoped', isScoped);
+    el.title = isScoped ? `${t.name} · активная область ротации` : t.name;
+    el.onclick = () => {
+      if (subFilter === t.id) return;
+      subFilter = t.id;
+      $('nodes').scrollTop = 0;
+      drawPool();
+    };
+  });
+  const showScope = !!subFilter && (enabledSubs.length > 1 || !!activeScope);
+  $('scope-switch').hidden = !showScope;
+  if (showScope) {
+    $('scope-only').setAttribute('aria-pressed', String(activeScope === subFilter));
+    $('scope-all').setAttribute('aria-pressed', String(!activeScope));
+  }
+  const activeSubObj = subFilter ? enabledSubs.find(s => s.id === subFilter) : null;
+  $('scope-context').hidden = !activeSubObj;
+  if (activeSubObj) text($('scope-context-name'), activeSubObj.name);
+  $('pool-panel').classList.toggle('no-sub-bar', !activeSubObj && !showScope);
+  $('sub-bar-cfg').hidden = !subFilter;
+}
+
 function drawPool() {
-  const codes = [...new Set(pool.map(n => code(n.country)))].sort();
-  if (pool.length && !codes.includes(filter)) filter = '';
+  drawSubBar();
+  drawSubsCard();
+  const subPool = subFilter ? pool.filter(n => n.subscription_id === subFilter) : pool;
+  const codes = [...new Set(subPool.map(n => code(n.country)))].sort();
+  if (subPool.length && filter && !codes.includes(filter)) filter = '';
   reconcile($('filters'),['',...codes],cc => cc,(el,cc) => {
-    text(el,cc || `Все (${pool.length})`);
+    text(el,cc || `Все (${subPool.length})`);
     el.setAttribute('aria-pressed',String(cc === filter));
     el.onclick = () => { filter = cc; $('nodes').scrollTop = 0; drawPool(); };
   });
   const query = $('search').value.toLowerCase().trim();
-  const visible = pool.filter(n => {
+  const visible = subPool.filter(n => {
     const cc = code(n.country);
-    return (!filter || cc === filter) && `${cc} ${nameOf(cc)} :${n.port}`.toLowerCase().includes(query);
-  });
-  text($('count'), query || filter ? `${visible.length}/${pool.length}` : '');
-  $('nodes').classList.toggle('filtered', !!query && !!pool.length);
+    return (!filter || cc === filter)
+      && `${cc} ${nameOf(cc)} :${n.port} ${n.subscription_name || ''}`.toLowerCase().includes(query);
+  }).sort(compareNodes);
+  text($('count'), query || filter ? `${visible.length}/${subPool.length}` : '');
+  $('nodes').classList.toggle('filtered', !!query && !!subPool.length);
+  const showSubTags = !subFilter && subsData.length > 1;
   reconcile($('nodes'),visible,n => n.port,(el,n) => {
     if (!el.children.length) {
       el.className = 'row node-row';
@@ -547,6 +1564,9 @@ function drawPool() {
       flag.className = 'flag';
       const name = document.createElement('span');
       name.className = 'node-name';
+      const subTag = document.createElement('span');
+      subTag.className = 'sub-tag';
+      subTag.hidden = true;
       const badge = document.createElement('span');
       badge.className = 'cd-badge';
       badge.hidden = true;
@@ -557,7 +1577,7 @@ function drawPool() {
       clear.title = 'Сбросить лимит';
       clear.setAttribute('aria-label','Сбросить лимит');
       clear.hidden = true;
-      country.append(flag,name,badge,clear);
+      country.append(flag,name,subTag,badge,clear);
       const address = document.createElement('span');
       address.className = 'mono address';
       const port = document.createElement('span');
@@ -567,6 +1587,7 @@ function drawPool() {
       el.append(country,address,port,pingEl);
       el._flag = flag;
       el._name = name;
+      el._subTag = subTag;
       el._address = address;
       el._port = port;
       el._badge = badge;
@@ -583,6 +1604,14 @@ function drawPool() {
     const cc = code(n.country);
     setFlag(el._flag,cc);
     text(el._name,nameOf(cc));
+    const hasTag = showSubTags && !!n.subscription_name;
+    el._subTag.hidden = !hasTag;
+    if (hasTag) {
+      text(el._subTag, n.subscription_name);
+      el._subTag.title = n.subscription_name;
+    } else {
+      el._subTag.removeAttribute('title');
+    }
     text(el._address,mask(n.ip_masked));
     text(el._port,':'+number(n.port));
     ping(el._ping,n.latency_ms);
@@ -599,13 +1628,430 @@ function drawPool() {
 }
 $('search').addEventListener('input', () => { $('nodes').scrollTop = 0; drawPool(); });
 
+/* Subscriptions modal (strictly DOM API; polling never resets open edit inputs) */
+function clearDeleteConfirm() {
+  clearTimeout(deleteConfirmTimer);
+  deleteConfirmTimer = null;
+  deleteConfirmId = null;
+}
+function initEditFields(item, sub) {
+  item._nameInput.value = sub.name || '';
+  item._editEnabled = !!sub.enabled;
+  item._editToggle.setAttribute('aria-checked', String(item._editEnabled));
+  item._latInput.value = Number.isSafeInteger(sub.max_latency_ms) && sub.max_latency_ms > 0
+    ? String(sub.max_latency_ms) : '';
+  item._maxNodesInput.value = Number.isSafeInteger(sub.max_nodes) && sub.max_nodes > 0
+    ? String(sub.max_nodes) : '';
+  const ua = typeof sub.user_agent === 'string' ? sub.user_agent.trim() : '';
+  if (!ua) {
+    item._uaSelect.value = 'auto';
+    item._uaCustom.value = '';
+    item._uaCustom.hidden = true;
+  } else if (ua === 'Happ/4.8.17' || ua === 'v2rayN/7.0') {
+    item._uaSelect.value = ua;
+    item._uaCustom.value = '';
+    item._uaCustom.hidden = true;
+  } else {
+    item._uaSelect.value = 'custom';
+    item._uaCustom.value = ua;
+    item._uaCustom.hidden = false;
+  }
+  item._urlInput.value = '';
+  setFormMsg(item._editMsg, '');
+  item._loadedEditSub = sub.id;
+}
+function openSubsModal(targetSubId = null, focusAdd = false) {
+  subsModalOpen = true;
+  editingSubId = targetSubId && subsData.some(s => s.id === targetSubId) ? targetSubId : null;
+  clearDeleteConfirm();
+  setFormMsg($('add-sub-msg'), '');
+  $('subs-backdrop').hidden = false;
+  drawSubsModal(true);
+  controls();
+  if (editingSubId) {
+    const item = Array.from($('subs-list').children).find(el => el.dataset.subId === editingSubId);
+    if (item && item._nameInput) {
+      item.scrollIntoView({ block: 'nearest' });
+      item._nameInput.focus();
+      return;
+    }
+  }
+  if (focusAdd) {
+    $('add-sub-url').scrollIntoView({ block: 'nearest' });
+    $('add-sub-url').focus();
+    return;
+  }
+  $('subs-close').focus();
+}
+function closeSubsModal() {
+  if (subsBusy) return;
+  subsModalOpen = false;
+  editingSubId = null;
+  clearDeleteConfirm();
+  $('subs-backdrop').hidden = true;
+}
+function drawSubsModal(forceInitEdit = false) {
+  const list = $('subs-list');
+  if (!subsData.length) {
+    if (!list.firstChild || !list.firstChild.classList.contains('subs-empty')) {
+      list.replaceChildren();
+      const empty = document.createElement('div');
+      empty.className = 'subs-empty';
+      text(empty, 'Подписок пока нет. Добавьте первую ниже.');
+      list.append(empty);
+    }
+    return;
+  }
+  const existing = new Map();
+  for (const child of Array.from(list.children)) {
+    if (child.dataset.subId) existing.set(child.dataset.subId, child);
+    else child.remove();
+  }
+  const locked = isLocked();
+  subsData.forEach((sub, idx) => {
+    let item = existing.get(sub.id);
+    existing.delete(sub.id);
+    if (!item) {
+      item = document.createElement('div');
+      item.className = 'sub-item';
+      item.dataset.subId = sub.id;
+
+      const top = document.createElement('div');
+      top.className = 'sub-item-top';
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'sub-toggle';
+      toggle.setAttribute('role', 'switch');
+      const nameEl = document.createElement('span');
+      nameEl.className = 'sub-item-name';
+      const statsEl = document.createElement('span');
+      statsEl.className = 'mono sub-item-stats';
+      top.append(toggle, nameEl, statsEl);
+
+      const meta = document.createElement('div');
+      meta.className = 'sub-item-meta';
+      const urlEl = document.createElement('span');
+      urlEl.className = 'mono sub-item-url';
+      const actions = document.createElement('div');
+      actions.className = 'sub-item-actions';
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'sub-act-btn';
+      actions.append(editBtn);
+      meta.append(urlEl, actions);
+
+      const errEl = document.createElement('div');
+      errEl.className = 'sub-item-err';
+      errEl.hidden = true;
+
+      const editBox = document.createElement('div');
+      editBox.className = 'sub-edit';
+      editBox.hidden = true;
+
+      const editHead = document.createElement('div');
+      editHead.className = 'sub-edit-head';
+      const toggleWrap = document.createElement('span');
+      toggleWrap.className = 'sub-edit-toggle-label';
+      const editToggle = document.createElement('button');
+      editToggle.type = 'button';
+      editToggle.className = 'sub-toggle';
+      editToggle.setAttribute('role', 'switch');
+      const editToggleText = document.createElement('span');
+      text(editToggleText, 'Подписка включена');
+      toggleWrap.append(editToggle, editToggleText);
+      editHead.append(toggleWrap);
+
+      const nameField = document.createElement('label');
+      nameField.className = 'field';
+      const nameLbl = document.createElement('span');
+      nameLbl.className = 'field-label';
+      text(nameLbl, 'Название');
+      const nameInput = document.createElement('input');
+      nameInput.className = 'input';
+      nameInput.type = 'text';
+      nameInput.maxLength = 64;
+      nameInput.autocomplete = 'off';
+      nameInput.spellcheck = false;
+      nameField.append(nameLbl, nameInput);
+
+      const editGrid = document.createElement('div');
+      editGrid.className = 'sub-edit-grid';
+
+      const latField = document.createElement('label');
+      latField.className = 'field';
+      const latLbl = document.createElement('span');
+      latLbl.className = 'field-label';
+      text(latLbl, 'Порог задержки (мс)');
+      const latInput = document.createElement('input');
+      latInput.className = 'input';
+      latInput.type = 'number';
+      latInput.min = '1';
+      latInput.max = '60000';
+      latInput.step = '50';
+      latInput.autocomplete = 'off';
+      latInput.placeholder = 'Авто (500)';
+      latField.append(latLbl, latInput);
+
+      const maxNodesField = document.createElement('label');
+      maxNodesField.className = 'field';
+      const maxNodesLbl = document.createElement('span');
+      maxNodesLbl.className = 'field-label';
+      text(maxNodesLbl, 'Лимит слотов');
+      const maxNodesInput = document.createElement('input');
+      maxNodesInput.className = 'input';
+      maxNodesInput.type = 'number';
+      maxNodesInput.min = '1';
+      maxNodesInput.max = '65535';
+      maxNodesInput.step = '1';
+      maxNodesInput.autocomplete = 'off';
+      maxNodesInput.placeholder = 'Авто';
+      maxNodesField.append(maxNodesLbl, maxNodesInput);
+
+      editGrid.append(latField, maxNodesField);
+
+      const editHint = document.createElement('div');
+      editHint.className = 'field-hint';
+      text(editHint, 'По умолчанию 500 мс (для каскадов 1500+). Пустой лимит слотов — авто.');
+
+      const uaWrap = document.createElement('div');
+      uaWrap.className = 'sub-edit-ua';
+      const uaField = document.createElement('label');
+      uaField.className = 'field';
+      const uaLbl = document.createElement('span');
+      uaLbl.className = 'field-label';
+      text(uaLbl, 'User-Agent');
+      const uaSelect = document.createElement('select');
+      uaSelect.className = 'select';
+      for (const preset of UA_PRESETS) {
+        const opt = document.createElement('option');
+        opt.value = preset.value;
+        text(opt, preset.label);
+        uaSelect.append(opt);
+      }
+      uaField.append(uaLbl, uaSelect);
+      const uaCustom = document.createElement('input');
+      uaCustom.className = 'input';
+      uaCustom.type = 'text';
+      uaCustom.maxLength = 128;
+      uaCustom.autocomplete = 'off';
+      uaCustom.spellcheck = false;
+      uaCustom.placeholder = 'Укажите User-Agent';
+      uaCustom.hidden = true;
+      uaSelect.addEventListener('change', () => {
+        const isCustom = uaSelect.value === 'custom';
+        uaCustom.hidden = !isCustom;
+        if (isCustom) uaCustom.focus();
+      });
+      uaWrap.append(uaField, uaCustom);
+
+      const urlField = document.createElement('label');
+      urlField.className = 'field';
+      const urlLbl = document.createElement('span');
+      urlLbl.className = 'field-label';
+      text(urlLbl, 'Новая ссылка (необязательно)');
+      const urlInput = document.createElement('textarea');
+      urlInput.className = 'textarea compact';
+      urlInput.rows = 2;
+      urlInput.autocomplete = 'off';
+      urlInput.spellcheck = false;
+      urlInput.placeholder = 'Оставьте пустым, чтобы не менять ссылку';
+      urlField.append(urlLbl, urlInput);
+
+      const editMsg = document.createElement('div');
+      editMsg.className = 'form-msg';
+      editMsg.hidden = true;
+
+      const editBtns = document.createElement('div');
+      editBtns.className = 'sub-edit-btns';
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn-danger';
+      const rightBtns = document.createElement('div');
+      rightBtns.className = 'sub-edit-btns-right';
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'btn-secondary';
+      text(cancelBtn, 'Отмена');
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'btn-primary';
+      saveBtn.style.height = '32px';
+      saveBtn.style.fontSize = '12px';
+      const saveSpan = document.createElement('span');
+      text(saveSpan, 'Сохранить');
+      saveBtn.append(saveSpan);
+      rightBtns.append(cancelBtn, saveBtn);
+      editBtns.append(delBtn, rightBtns);
+
+      editBox.append(editHead, nameField, editGrid, editHint, uaWrap, urlField, editMsg, editBtns);
+      item.append(top, meta, errEl, editBox);
+
+      item._toggle = toggle;
+      item._name = nameEl;
+      item._stats = statsEl;
+      item._url = urlEl;
+      item._editBtn = editBtn;
+      item._delBtn = delBtn;
+      item._err = errEl;
+      item._editBox = editBox;
+      item._editToggle = editToggle;
+      item._editEnabled = true;
+      item._nameInput = nameInput;
+      item._latInput = latInput;
+      item._maxNodesInput = maxNodesInput;
+      item._uaSelect = uaSelect;
+      item._uaCustom = uaCustom;
+      item._urlInput = urlInput;
+      item._editMsg = editMsg;
+      item._cancelBtn = cancelBtn;
+      item._saveBtn = saveBtn;
+      item._loadedEditSub = null;
+
+      editToggle.onclick = () => {
+        item._editEnabled = !item._editEnabled;
+        editToggle.setAttribute('aria-checked', String(item._editEnabled));
+      };
+      toggleWrap.onclick = e => {
+        if (e.target !== editToggle && !editToggle.disabled) editToggle.click();
+      };
+    }
+
+    item.classList.toggle('disabled', !sub.enabled);
+    item._toggle.setAttribute('aria-checked', String(!!sub.enabled));
+    item._toggle.title = sub.enabled ? 'Выключить подписку' : 'Включить подписку';
+    item._toggle.setAttribute('aria-label', `${sub.enabled ? 'Выключить' : 'Включить'} ${sub.name}`);
+    setDisabled(item._toggle, locked);
+    item._toggle.onclick = () => updateSubscription(sub.id, { enabled: !sub.enabled }, item._toggle);
+
+    text(item._name, sub.name);
+    item._name.title = sub.name;
+    const metaParts = [`${number(sub.alive_nodes)}/${number(sub.total_nodes)} узл.`];
+    if (Number.isSafeInteger(sub.max_latency_ms) && sub.max_latency_ms > 0) metaParts.push(`≤${sub.max_latency_ms} мс`);
+    if (Number.isSafeInteger(sub.max_nodes) && sub.max_nodes > 0) metaParts.push(`≤${sub.max_nodes} слот.`);
+    const uaShort = uaLabelShort(sub.user_agent);
+    if (uaShort) metaParts.push(uaShort);
+    text(item._stats, metaParts.join(' · '));
+    text(item._url, sub.url_masked || '***');
+    item._url.title = sub.url_masked || '';
+
+    const isEditing = editingSubId === sub.id;
+    text(item._editBtn, isEditing ? 'Свернуть' : 'Настроить');
+    setDisabled(item._editBtn, locked);
+    item._editBtn.onclick = () => {
+      if (editingSubId === sub.id) {
+        editingSubId = null;
+        item._loadedEditSub = null;
+        clearDeleteConfirm();
+      } else {
+        editingSubId = sub.id;
+        clearDeleteConfirm();
+        initEditFields(item, sub);
+      }
+      drawSubsModal();
+      if (editingSubId === sub.id) item._nameInput.focus();
+    };
+
+    if (isEditing && (forceInitEdit || item._loadedEditSub !== sub.id)) {
+      initEditFields(item, sub);
+    }
+    if (!isEditing) {
+      item._loadedEditSub = null;
+    }
+
+    const isConfirmingDel = deleteConfirmId === sub.id;
+    item._delBtn.classList.toggle('confirm', isConfirmingDel);
+    text(item._delBtn, isConfirmingDel ? 'Подтвердить?' : 'Удалить');
+    setDisabled(item._delBtn, locked);
+    item._delBtn.onclick = () => {
+      if (deleteConfirmId === sub.id) {
+        clearDeleteConfirm();
+        deleteSubscription(sub.id, item._delBtn);
+      } else {
+        clearDeleteConfirm();
+        deleteConfirmId = sub.id;
+        drawSubsModal();
+        deleteConfirmTimer = setTimeout(() => {
+          deleteConfirmId = null;
+          if (subsModalOpen) drawSubsModal();
+        }, 4000);
+      }
+    };
+
+    const errText = typeof sub.last_error === 'string' && sub.last_error.trim() ? sub.last_error.trim() : '';
+    item._err.hidden = !errText;
+    if (errText) text(item._err, errText);
+
+    item._editBox.hidden = !isEditing;
+    setDisabled(item._cancelBtn, locked);
+    item._cancelBtn.onclick = () => {
+      editingSubId = null;
+      item._loadedEditSub = null;
+      clearDeleteConfirm();
+      drawSubsModal();
+    };
+    setDisabled(item._saveBtn, locked);
+    item._saveBtn.onclick = () => {
+      const nextName = item._nameInput.value.trim();
+      if (!nextName) {
+        setFormMsg(item._editMsg, 'Укажите название подписки.');
+        item._nameInput.focus();
+        return;
+      }
+      const parsedLat = parseOptionalInt(item._latInput.value, 1, 60000);
+      if (!parsedLat.ok) {
+        setFormMsg(item._editMsg, 'Порог задержки: число от 1 до 60000 мс или пусто.');
+        item._latInput.focus();
+        return;
+      }
+      const parsedNodes = parseOptionalInt(item._maxNodesInput.value, 1, 65535);
+      if (!parsedNodes.ok) {
+        setFormMsg(item._editMsg, 'Лимит слотов: число от 1 до 65535 или пусто.');
+        item._maxNodesInput.focus();
+        return;
+      }
+      let nextUa = null;
+      if (item._uaSelect.value === 'custom') {
+        const customUa = item._uaCustom.value.trim();
+        if (!customUa) {
+          setFormMsg(item._editMsg, 'Укажите User-Agent или выберите «Авто».');
+          item._uaCustom.focus();
+          return;
+        }
+        nextUa = customUa;
+      } else if (item._uaSelect.value !== 'auto') {
+        nextUa = item._uaSelect.value;
+      }
+      const patch = {
+        name: nextName,
+        enabled: item._editEnabled,
+        max_latency_ms: parsedLat.value,
+        max_nodes: parsedNodes.value,
+        user_agent: nextUa
+      };
+      const newUrl = normalizeSourceInput(item._urlInput.value);
+      if (newUrl) patch.url = newUrl;
+      setFormMsg(item._editMsg, '');
+      updateSubscription(sub.id, patch, item._saveBtn, item._editMsg);
+    };
+
+    if (list.children[idx] !== item) list.insertBefore(item, list.children[idx] || null);
+  });
+  existing.forEach(el => el.remove());
+}
+
 // Only display recognized fields. Never render raw API messages or error bodies.
 const labels = {
-  CONNECT:'Подключение', ROTATE:'Смена IP', SELECT:'Выбор ноды', LIMIT:'Лимит запросов',
+  CONNECT:'Подключение', ROTATE:'Смена IP', SELECT:'Выбор узла', LIMIT:'Лимит запросов',
   SKIP:'Пропуск события', WARN:'Предупреждение', HOOK:'Состояние хука', XRAY:'Процесс Xray',
   ERR:'Ошибка узла', ERROR:'Ошибка операции', REPROBE:'Проверка пула', SHUTDOWN:'Остановка',
   START:'Запуск', INFO:'Событие сервиса'
 };
+function eventCategory(tag, isBadXray) {
+  if (tag === 'LIMIT' || tag === 'SKIP' || tag === 'WARN') return 'limits';
+  if (tag === 'ROTATE' || tag === 'SELECT') return 'rotations';
+  if (tag === 'ERROR' || tag === 'ERR' || (tag === 'XRAY' && isBadXray)) return 'errors';
+  return 'other';
+}
 function eventRow(raw) {
   const row = document.createElement('div');
   const time = document.createElement('time'), badge = document.createElement('b');
@@ -617,6 +2063,7 @@ function eventRow(raw) {
   time.textContent = raw.match(/\d\d:\d\d:\d\d/)?.[0] || '—';
   badge.className = badge.textContent = tag;
   let detail = labels[tag];
+  let isBadXray = false;
   if (tag === 'CONNECT') {
     const target = host(raw.match(/\bCONNECT\s*:?\s*([a-z0-9.-]+)/i)?.[1]);
     if (target !== '—') detail = target;
@@ -633,15 +2080,18 @@ function eventRow(raw) {
     const retryMatch = raw.match(/\bXRAY\s+Ошибка перезапуска\s*\(попытка\s+(\d+\/\d+)\)\s*$/);
     if (stoppedMatch) {
       badge.classList.add('bad');
+      isBadXray = true;
       detail = `Остановился (код ${stoppedMatch[1]})${stoppedMatch[2] ? ': ' + stoppedMatch[2] : ''}`;
     } else if (/\bXRAY\s+Перезапущен\s*$/.test(raw)) {
       badge.classList.add('ok');
       detail = 'Перезапущен';
     } else if (retryMatch) {
       badge.classList.add('bad');
+      isBadXray = true;
       detail = `Ошибка перезапуска (попытка ${retryMatch[1]})`;
     } else if (/\bXRAY\s+Автоперезапуск остановлен\s*$/.test(raw)) {
       badge.classList.add('bad');
+      isBadXray = true;
       detail = 'Автоперезапуск остановлен';
     }
   } else if (tag === 'LIMIT') {
@@ -662,23 +2112,35 @@ function eventRow(raw) {
     else if (/\bSKIP\s+Пропуск авторотации\b/.test(raw)) detail = 'Пропуск авторотации';
   } else if (tag === 'WARN') {
     const soonest = raw.match(/Все живые ноды в лимите.*?\(сброс через\s+((?:0м|<1м|\d+м|\d+ч \d+м))\)/i);
-    if (soonest) detail = `Все живые ноды в лимите — ближайший сброс через ${soonest[1]}`;
-    else detail = /Все живые ноды в лимите/i.test(raw) ? 'Все живые ноды в лимите — выбрана с ближайшим сбросом' : labels.WARN;
+    if (soonest) detail = `Все доступные узлы в лимите — ближайший сброс через ${soonest[1]}`;
+    else detail = /Все живые ноды в лимите/i.test(raw) ? 'Все доступные узлы в лимите — выбран ближайший по сбросу' : labels.WARN;
   } else if (tag === 'HOOK') {
-    detail = /\bfailed\b/i.test(raw) ? 'Ошибка подключения' : /unhook/i.test(raw) ? 'Отключён' : 'Подключён';
+    detail = /\bfailed\b/i.test(raw) ? 'Ошибка подключения' : /unhook/i.test(raw) ? 'Отключён' : 'Активен';
   } else if (tag === 'ERROR') {
     if (/\bHOOK\b/i.test(raw)) detail = 'Ошибка подключения хука';
     else if (/\bREPROBE\b/i.test(raw)) detail = 'Ошибка проверки пула';
+    else if (/загрузить пул подписок/i.test(raw)) detail = 'Не удалось загрузить пул подписок';
   } else if (tag === 'REPROBE' && /done/i.test(raw)) detail = 'Пул обновлён';
   else if (tag === 'INFO') {
     const restored = raw.match(/Восстановлено лимитов:\s*\d+(?:\s*—[^\n]*)?/);
     if (restored) detail = restored[0].replace(/\?\?\s+/g, '');
   }
+  const cat = eventCategory(tag, isBadXray);
+  row.dataset.cat = cat;
+  row.hidden = logFilter !== 'all' && cat !== logFilter;
   row.append(time,badge,detail);
   return row;
 }
 const log = $('events');
 let previous = [], follow = true;
+function applyLogFilter() {
+  for (const row of log.children) {
+    row.hidden = logFilter !== 'all' && row.dataset.cat !== logFilter;
+  }
+  for (const btn of $('log-filters').children) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.logFilter === logFilter));
+  }
+}
 function updateLog(next) {
   let overlap = Math.min(previous.length,next.length);
   while (overlap && !previous.slice(-overlap).every((v,i) => v === next[i])) overlap--;
@@ -696,11 +2158,69 @@ $('toggle').onclick = () => {
   $('toggle').setAttribute('aria-expanded',String(!log.hidden));
   if (follow && !log.hidden) log.scrollTop = log.scrollHeight;
 };
+for (const btn of $('log-filters').children) {
+  btn.onclick = () => {
+    logFilter = btn.dataset.logFilter || 'all';
+    applyLogFilter();
+    if (!log.hidden) log.scrollTop = log.scrollHeight;
+  };
+}
 
-async function request(path,method = 'GET') {
-  const response = await fetch('/'+path,{method, cache:'no-store', credentials:'omit',
-    redirect:'error', signal:AbortSignal.timeout(path === 'reprobe' ? 120000 : 6000)});
-  if (!response.ok) throw new Error(String(response.status));
+async function copyProxyUrl() {
+  const value = $('proxy-url').textContent;
+  if (!value || value === '—') return;
+  let copied = false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(value);
+      copied = true;
+    }
+  } catch {}
+  if (!copied) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = value;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.append(ta);
+      ta.select();
+      copied = document.execCommand('copy');
+      ta.remove();
+    } catch {}
+  }
+  if (!copied) {
+    toast('Не удалось скопировать адрес', true);
+    return;
+  }
+  clearTimeout(copyTimer);
+  $('copy-proxy').classList.add('copied');
+  text($('copy-proxy'), 'Скопировано');
+  copyTimer = setTimeout(() => {
+    $('copy-proxy').classList.remove('copied');
+    text($('copy-proxy'), 'Копировать');
+  }, 2000);
+}
+
+async function request(path, method = 'GET', payload = undefined) {
+  const longOp = path === 'reprobe' || path.startsWith('subscriptions/');
+  const init = {
+    method,
+    cache: 'no-store',
+    credentials: 'omit',
+    redirect: 'error',
+    signal: AbortSignal.timeout(longOp ? 120000 : 6000)
+  };
+  if (payload !== undefined) {
+    init.headers = { 'Content-Type': 'application/json' };
+    init.body = JSON.stringify(payload);
+  }
+  const response = await fetch('/'+path, init);
+  if (!response.ok) {
+    const err = new Error(String(response.status));
+    err.status = response.status;
+    throw err;
+  }
   return response.json();
 }
 async function refresh() {
@@ -710,40 +2230,57 @@ async function refresh() {
   pendingRefresh = false;
   const version = revision;
   try {
-    const [st,nodes,logs] = await Promise.all(['status','nodes','logs'].map(path => request(path)));
+    const [st,nodes,logs,subs] = await Promise.all(['status','nodes','logs','subscriptions'].map(path => request(path)));
     if (version !== revision) return;
     if (st.uptime_secs < statusData?.uptime_secs) previous = [];
-    render(st,nodes);
+    render(st,nodes,subs);
     updateLog(logs.events);
   } catch {
-    if (version === revision && !busy) render(null,[]);
+    if (version === revision && !isLocked()) render(null,[],subsData);
   } finally {
     polling = false;
-    if ((version !== revision || pendingRefresh) && !busy && !stopped && !document.hidden) {
+    if ((version !== revision || pendingRefresh) && !isLocked() && !stopped && !document.hidden) {
       pendingRefresh = false;
       refresh();
     }
   }
 }
 function startPolling() {
-  if (pollTimer === null && !stopped && !document.hidden) pollTimer = setInterval(refresh,1500);
+  if (stopped || document.hidden) return;
+  if (pollTimer === null) pollTimer = setInterval(refresh,1500);
+  if (utcTimer === null) {
+    updateUtcCountdown();
+    utcTimer = setInterval(updateUtcCountdown, 1000);
+  }
 }
 function stopPolling() {
   if (pollTimer !== null) { clearInterval(pollTimer); pollTimer = null; }
+  if (utcTimer !== null) { clearInterval(utcTimer); utcTimer = null; }
 }
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { stopPolling(); return; }
+  updateUtcCountdown();
   refresh();
   startPolling();
 });
 function disarm() {
   clearTimeout(confirmTimer);
   confirmTimer = null;
-  $('shutdown').classList.remove('confirm');
-  text($('shutdown').lastElementChild,'Остановить');
+  for (const id of ['shutdown', 'setup-stop']) {
+    const btn = $(id);
+    btn.classList.remove('confirm');
+    text(btn.lastElementChild, 'Остановить');
+  }
 }
+function armShutdown(btn) {
+  if (confirmTimer) return act('shutdown');
+  btn.classList.add('confirm');
+  text(btn.lastElementChild, 'Подтвердить?');
+  confirmTimer = setTimeout(disarm, 4000);
+}
+
 async function act(action,port) {
-  if (busy || !statusData || statusData.rotating || stopped) return;
+  if (isLocked() || !statusData || statusData.rotating || stopped) return;
   disarm();
   busy = action;
   revision++;
@@ -757,7 +2294,7 @@ async function act(action,port) {
         const hopped = await request('hop','POST');
         toast(`Лимит отмечен · IP изменён · ${code(hopped.country)}`);
       } catch {
-        toast('Лимит отмечен, но свободных нод нет', true);
+        toast('Лимит отмечен · свободных узлов нет', true);
       }
       return;
     }
@@ -768,18 +2305,19 @@ async function act(action,port) {
     if (action === 'shutdown') {
       stopped = true;
       stopPolling();
-      render(null,[]);
+      closeSubsModal();
+      render(null,[],subsData);
       toast('Остановка запрошена. Окно можно закрыть.');
     } else if (action === 'cooldown-clear' || action === 'cooldown-clear-all') {
       if (action === 'cooldown-clear-all') setCooldownPop(false);
       toast(action === 'cooldown-clear' ? 'Лимит снят' : 'Все лимиты сброшены');
     } else {
-      toast(action === 'reprobe' ? `Пул обновлён · ${number(result.unique_ips)} нод` :
-        `${action === 'hop' ? 'IP изменён' : 'Нода выбрана'} · ${code(result.country)}`);
+      toast(action === 'reprobe' ? `Пул обновлён · узлов: ${number(result.unique_ips)}` :
+        `${action === 'hop' ? 'IP изменён' : 'Узел выбран'} · ${code(result.country)}`);
     }
   } catch (error) {
-    toast(error.message === '409' ? 'Смена IP пока недоступна' :
-      error.message === '503' ? 'Нет доступных нод' : 'Не удалось выполнить команду', true);
+    toast(error.status === 409 ? 'Смена IP недоступна' :
+      error.status === 503 ? 'Нет доступных узлов' : 'Не удалось выполнить команду', true);
   } finally {
     revision++;
     busy = '';
@@ -787,29 +2325,191 @@ async function act(action,port) {
     refresh();
   }
 }
+
+async function setScope(subscriptionId) {
+  if (isLocked() || !statusData || statusData.rotating || stopped) return;
+  busy = 'scope';
+  revision++;
+  controls();
+  try {
+    await request('scope', 'POST', { subscription_id: subscriptionId });
+    toast(subscriptionId ? 'Ротация: текущая подписка' : 'Ротация: все подписки');
+  } catch (err) {
+    toast(apiErrorText(err, 'Не удалось изменить область ротации'), true);
+  } finally {
+    revision++;
+    busy = '';
+    controls();
+    refresh();
+  }
+}
+
+async function submitSubscriptionAdd(mode) {
+  if (isLocked() || !statusData || stopped) return;
+  const isSetup = mode === 'setup';
+  const urlEl = $(isSetup ? 'setup-url' : 'add-sub-url');
+  const nameEl = $(isSetup ? 'setup-name' : 'add-sub-name');
+  const msgEl = $(isSetup ? 'setup-msg' : 'add-sub-msg');
+  const latEl = isSetup ? null : $('add-sub-latency');
+  const maxNodesEl = isSetup ? null : $('add-sub-max-nodes');
+
+  const source = normalizeSourceInput(urlEl.value);
+  if (!source) {
+    setFormMsg(msgEl, 'Укажите ссылку подписки (https://...) или список узлов.');
+    urlEl.focus();
+    return;
+  }
+  const payload = { url: source };
+  const cleanName = nameEl.value.trim();
+  if (cleanName) payload.name = cleanName;
+  if (latEl) {
+    const parsedLat = parseOptionalInt(latEl.value, 1, 60000);
+    if (!parsedLat.ok) {
+      setFormMsg(msgEl, 'Порог задержки: число от 1 до 60000 мс или пусто.');
+      latEl.focus();
+      return;
+    }
+    if (parsedLat.value !== null) payload.max_latency_ms = parsedLat.value;
+  }
+  if (maxNodesEl) {
+    const parsedNodes = parseOptionalInt(maxNodesEl.value, 1, 65535);
+    if (!parsedNodes.ok) {
+      setFormMsg(msgEl, 'Лимит слотов: число от 1 до 65535 или пусто.');
+      maxNodesEl.focus();
+      return;
+    }
+    if (parsedNodes.value !== null) payload.max_nodes = parsedNodes.value;
+  }
+
+  setFormMsg(msgEl, '');
+  subsBusy = isSetup ? 'setup-add' : 'modal-add';
+  revision++;
+  controls();
+  try {
+    const res = await request('subscriptions/add', 'POST', payload);
+    const st = res?.status;
+    urlEl.value = '';
+    nameEl.value = '';
+    if (latEl) latEl.value = '';
+    if (maxNodesEl) maxNodesEl.value = '';
+    if (st && st.setup_required) {
+      setFormMsg(msgEl, 'Подписка сохранена, но доступных узлов не найдено. Проверьте ссылку или добавьте другую.');
+    } else {
+      const alive = number(st?.alive_nodes);
+      toast(`Подписка добавлена · узлов: ${alive}`);
+      if (!isSetup && subsModalOpen) {
+        subsBusy = '';
+        closeSubsModal();
+      }
+    }
+  } catch (err) {
+    setFormMsg(msgEl, apiErrorText(err, 'Не удалось добавить подписку. Проверьте подключение и ссылку.'));
+  } finally {
+    revision++;
+    subsBusy = '';
+    controls();
+    await refresh();
+    if (subsModalOpen) drawSubsModal();
+  }
+}
+
+async function updateSubscription(id, patch, busyBtn, errEl) {
+  if (isLocked() || !statusData || stopped) return;
+  subsBusy = 'update';
+  revision++;
+  if (busyBtn) busyBtn.setAttribute('aria-busy', 'true');
+  controls();
+  try {
+    await request('subscriptions/update', 'POST', { id, ...patch });
+    if (editingSubId === id && 'name' in patch) editingSubId = null;
+    toast('Подписка сохранена');
+  } catch (err) {
+    const msg = apiErrorText(err, 'Не удалось сохранить подписку.');
+    if (errEl) setFormMsg(errEl, msg);
+    else toast(msg, true);
+  } finally {
+    if (busyBtn) busyBtn.removeAttribute('aria-busy');
+    revision++;
+    subsBusy = '';
+    controls();
+    await refresh();
+    if (subsModalOpen) drawSubsModal();
+  }
+}
+
+async function deleteSubscription(id, busyBtn) {
+  if (isLocked() || !statusData || stopped) return;
+  subsBusy = 'delete';
+  revision++;
+  if (busyBtn) busyBtn.setAttribute('aria-busy', 'true');
+  controls();
+  try {
+    await request('subscriptions/delete', 'POST', { id });
+    if (editingSubId === id) editingSubId = null;
+    if (subFilter === id) subFilter = '';
+    toast('Подписка удалена');
+  } catch (err) {
+    toast(apiErrorText(err, 'Не удалось удалить подписку.'), true);
+  } finally {
+    if (busyBtn) busyBtn.removeAttribute('aria-busy');
+    revision++;
+    subsBusy = '';
+    controls();
+    await refresh();
+    if (subsModalOpen) drawSubsModal();
+  }
+}
+
+$('setup-form').addEventListener('submit', e => { e.preventDefault(); submitSubscriptionAdd('setup'); });
+$('sub-add-form').addEventListener('submit', e => { e.preventDefault(); submitSubscriptionAdd('modal'); });
+$('setup-manage').onclick = () => openSubsModal();
+$('subs-open').onclick = () => openSubsModal();
+$('subs-card-add').onclick = () => openSubsModal(null, true);
+$('subs-card-all').onclick = () => { subFilter = ''; $('nodes').scrollTop = 0; drawPool(); };
+$('scope-context-clear').onclick = () => { subFilter = ''; $('nodes').scrollTop = 0; drawPool(); };
+$('sub-bar-cfg').onclick = () => { if (subFilter) openSubsModal(subFilter); };
+$('subs-close').onclick = () => closeSubsModal();
+$('subs-backdrop').addEventListener('click', e => { if (e.target === $('subs-backdrop')) closeSubsModal(); });
+$('scope-only').onclick = () => { if (subFilter && statusData?.active_scope !== subFilter) setScope(subFilter); };
+$('scope-all').onclick = () => { if (statusData?.active_scope) setScope(null); };
+$('copy-proxy').onclick = () => copyProxyUrl();
+$('sort-btn').onclick = e => {
+  e.stopPropagation();
+  setCooldownPop(false);
+  setSortMenu($('sort-menu').hidden);
+};
+
 $('hop').onclick = () => act('hop');
 $('reprobe').onclick = () => act('reprobe');
 $('mark-limit').onclick = () => act('mark-limit');
 $('hero').addEventListener('contextmenu', e => { e.preventDefault(); act('mark-limit'); });
 $('cooldown-all').onclick = e => {
   e.stopPropagation();
+  setSortMenu(false);
   setCooldownPop($('cooldown-pop').hidden);
 };
 $('cooldown-clear-all').onclick = () => { setCooldownPop(false); act('cooldown-clear-all'); };
+$('quota-clear-all').onclick = () => act('cooldown-clear-all');
 document.addEventListener('click', e => {
   if (!$('cooldown-pop').hidden && !e.target.closest?.('#cooldown-pop, #cooldown-all')) setCooldownPop(false);
+  if (!$('sort-menu').hidden && !e.target.closest?.('#sort-menu, #sort-btn')) setSortMenu(false);
 });
-$('shutdown').onclick = () => {
-  if (confirmTimer) return act('shutdown');
-  $('shutdown').classList.add('confirm');
-  text($('shutdown').lastElementChild,'Точно остановить?');
-  confirmTimer = setTimeout(disarm,4000);
-};
+$('shutdown').onclick = () => armShutdown($('shutdown'));
+$('setup-stop').onclick = () => armShutdown($('setup-stop'));
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') { disarm(); setCooldownPop(false); }
+  if (e.key === 'Escape') {
+    disarm();
+    setCooldownPop(false);
+    setSortMenu(false);
+    if (subsModalOpen) closeSubsModal();
+    return;
+  }
   if (e.repeat || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing) return;
-  if (e.code === 'KeyH' && !e.target.closest?.('input,textarea,[contenteditable]')) act('hop');
+  if (subsModalOpen || statusData?.setup_required) return;
+  if (e.code === 'KeyH' && !e.target.closest?.('input,textarea,select,[contenteditable]')) act('hop');
 });
+updateUtcCountdown();
+drawSortControls();
 drawPool();
 if (!document.hidden) {
   refresh();

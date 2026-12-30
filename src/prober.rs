@@ -1,5 +1,5 @@
 use crate::subscription::PoolSlot;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,6 +18,8 @@ pub struct LiveNode {
     pub ip: String,
     pub ip_masked: String,
     pub ip_hash: u64,
+    pub subscription_id: String,
+    pub subscription_name: String,
 }
 
 impl std::fmt::Debug for LiveNode {
@@ -28,6 +30,7 @@ impl std::fmt::Debug for LiveNode {
             .field("latency_ms", &self.latency_ms)
             .field("country", &self.country)
             .field("ip_masked", &self.ip_masked)
+            .field("subscription_id", &self.subscription_id)
             .finish_non_exhaustive()
     }
 }
@@ -42,13 +45,17 @@ pub struct ProbeSummary {
 pub async fn probe_pool(
     slots: &[PoolSlot],
     timeout_secs: u64,
-    max_latency_ms: u64,
+    default_max_latency_ms: u64,
     limited_ips: &HashSet<String>,
 ) -> ProbeSummary {
     let sem = Arc::new(Semaphore::new(PROBE_CONCURRENCY));
     let mut handles = Vec::with_capacity(slots.len());
+    let mut sub_limits: HashMap<String, u64> = HashMap::new();
 
-    for &slot in slots {
+    for slot in slots.iter().cloned() {
+        sub_limits
+            .entry(slot.subscription_id.clone())
+            .or_insert(slot.max_latency_ms);
         let permit_sem = Arc::clone(&sem);
         handles.push(tokio::spawn(async move {
             let _permit = permit_sem.acquire_owned().await.ok()?;
@@ -57,24 +64,32 @@ pub async fn probe_pool(
     }
 
     let mut alive_total = 0usize;
-    let mut best_by_ip: HashMap<u64, LiveNode> = HashMap::new();
+    // Deduplicate external IPs per subscription so a shared egress IP inside one
+    // subscription keeps the fastest port while distinct subscriptions retain visibility.
+    let mut best_by_key: HashMap<(String, u64), LiveNode> = HashMap::new();
 
     for handle in handles {
         if let Ok(Some(node)) = handle.await {
             alive_total += 1;
-            match best_by_ip.get(&node.ip_hash) {
+            let key = (node.subscription_id.clone(), node.ip_hash);
+            match best_by_key.get(&key) {
                 Some(existing) if existing.latency_ms <= node.latency_ms => {}
                 _ => {
-                    best_by_ip.insert(node.ip_hash, node);
+                    best_by_key.insert(key, node);
                 }
             }
         }
     }
 
-    let mut unique_nodes: Vec<LiveNode> = best_by_ip.into_values().collect();
+    let mut unique_nodes: Vec<LiveNode> = best_by_key.into_values().collect();
     unique_nodes.sort_by_key(|n| (n.latency_ms, n.slot_index));
     let unique_before_filter = unique_nodes.len();
-    unique_nodes = filter_nodes_by_latency(unique_nodes, max_latency_ms, limited_ips);
+    unique_nodes = filter_nodes_per_subscription(
+        unique_nodes,
+        default_max_latency_ms,
+        &sub_limits,
+        limited_ips,
+    );
 
     ProbeSummary {
         total_slots: slots.len(),
@@ -84,15 +99,43 @@ pub async fn probe_pool(
     }
 }
 
-pub fn filter_nodes_by_latency(
+/// Applies latency filtering independently per subscription so a slower cascade
+/// subscription is never wiped out alongside a fast subscription.
+pub fn filter_nodes_per_subscription(
     unique_nodes: Vec<LiveNode>,
+    default_max_latency_ms: u64,
+    sub_max_latency: &HashMap<String, u64>,
+    limited_ips: &HashSet<String>,
+) -> Vec<LiveNode> {
+    let mut by_sub: BTreeMap<String, Vec<LiveNode>> = BTreeMap::new();
+    for node in unique_nodes {
+        by_sub
+            .entry(node.subscription_id.clone())
+            .or_default()
+            .push(node);
+    }
+
+    let mut kept = Vec::new();
+    for (sub_id, group) in by_sub {
+        let limit = sub_max_latency
+            .get(&sub_id)
+            .copied()
+            .unwrap_or(default_max_latency_ms);
+        kept.extend(filter_group_by_latency(group, limit, limited_ips));
+    }
+    kept.sort_by_key(|n| (n.latency_ms, n.slot_index));
+    kept
+}
+
+fn filter_group_by_latency(
+    group: Vec<LiveNode>,
     max_latency_ms: u64,
     limited_ips: &HashSet<String>,
 ) -> Vec<LiveNode> {
     if max_latency_ms == 0 {
-        return unique_nodes;
+        return group;
     }
-    let fast: Vec<LiveNode> = unique_nodes
+    let fast: Vec<LiveNode> = group
         .iter()
         .filter(|n| n.latency_ms <= max_latency_ms)
         .cloned()
@@ -101,7 +144,7 @@ pub fn filter_nodes_by_latency(
     if fast_free_count >= 5 {
         fast
     } else {
-        unique_nodes
+        group
     }
 }
 
@@ -155,6 +198,8 @@ async fn probe_single_slot(slot: PoolSlot, timeout_secs: u64) -> Option<LiveNode
         ip: full_ip,
         ip_masked,
         ip_hash,
+        subscription_id: slot.subscription_id,
+        subscription_name: slot.subscription_name,
     })
 }
 
@@ -177,7 +222,7 @@ pub fn mask_ip(ip: &str) -> String {
 mod tests {
     use super::*;
 
-    fn node(slot: usize, latency_ms: u64, ip: &str) -> LiveNode {
+    fn node(slot: usize, latency_ms: u64, ip: &str, sub_id: &str) -> LiveNode {
         LiveNode {
             slot_index: slot,
             local_port: 42_001 + slot as u16,
@@ -186,32 +231,79 @@ mod tests {
             ip: ip.to_string(),
             ip_masked: mask_ip(ip),
             ip_hash: slot as u64,
+            subscription_id: sub_id.to_string(),
+            subscription_name: sub_id.to_string(),
         }
     }
 
     #[test]
     fn latency_filter_falls_back_when_fast_nodes_are_limited() {
         let nodes = vec![
-            node(0, 60, "203.0.113.1"),
-            node(1, 70, "203.0.113.2"),
-            node(2, 80, "203.0.113.3"),
-            node(3, 90, "203.0.113.4"),
-            node(4, 100, "203.0.113.5"),
-            node(5, 110, "203.0.113.6"),
-            node(6, 650, "198.51.100.1"),
-            node(7, 720, "198.51.100.2"),
+            node(0, 60, "203.0.113.1", "sub-1"),
+            node(1, 70, "203.0.113.2", "sub-1"),
+            node(2, 80, "203.0.113.3", "sub-1"),
+            node(3, 90, "203.0.113.4", "sub-1"),
+            node(4, 100, "203.0.113.5", "sub-1"),
+            node(5, 110, "203.0.113.6", "sub-1"),
+            node(6, 650, "198.51.100.1", "sub-1"),
+            node(7, 720, "198.51.100.2", "sub-1"),
         ];
         let all_fast_limited: HashSet<String> = (1..=6).map(|i| format!("203.0.113.{i}")).collect();
+        let sub_limits = HashMap::new();
 
         // All 6 fast nodes are limited -> fallback keeps the slower free nodes too.
-        let kept = filter_nodes_by_latency(nodes.clone(), 500, &all_fast_limited);
+        let kept =
+            filter_nodes_per_subscription(nodes.clone(), 500, &sub_limits, &all_fast_limited);
         assert_eq!(kept.len(), 8);
         assert!(kept.iter().any(|n| n.ip == "198.51.100.1"));
 
         // If 5 fast nodes are free, filter keeps only the fast subset.
         let one_limited: HashSet<String> = ["203.0.113.1".to_string()].into_iter().collect();
-        let filtered = filter_nodes_by_latency(nodes, 500, &one_limited);
+        let filtered = filter_nodes_per_subscription(nodes, 500, &sub_limits, &one_limited);
         assert_eq!(filtered.len(), 6);
         assert!(filtered.iter().all(|n| n.latency_ms <= 500));
+    }
+
+    #[test]
+    fn per_subscription_fallback_preserves_slow_cascade_alongside_fast_pool() {
+        let mut nodes = Vec::new();
+        // Fast subscription: 6 nodes at 60..110 ms + 1 slow node at 800 ms.
+        for i in 0..6 {
+            nodes.push(node(
+                i,
+                60 + (i as u64) * 10,
+                &format!("203.0.113.{}", i + 1),
+                "fast",
+            ));
+        }
+        nodes.push(node(6, 800, "203.0.113.99", "fast"));
+        // Slow cascade subscription: 3 nodes at 850..950 ms (all above 500 ms global limit).
+        for i in 0..3 {
+            nodes.push(node(
+                10 + i,
+                850 + (i as u64) * 50,
+                &format!("198.51.100.{}", i + 1),
+                "cascade",
+            ));
+        }
+
+        let sub_limits = HashMap::new();
+        let empty_limits = HashSet::new();
+        let kept = filter_nodes_per_subscription(nodes, 500, &sub_limits, &empty_limits);
+
+        let fast_kept: Vec<&LiveNode> = kept
+            .iter()
+            .filter(|n| n.subscription_id == "fast")
+            .collect();
+        let cascade_kept: Vec<&LiveNode> = kept
+            .iter()
+            .filter(|n| n.subscription_id == "cascade")
+            .collect();
+
+        // Fast subscription trimmed its 800ms outlier because it has 6 fast free nodes.
+        assert_eq!(fast_kept.len(), 6);
+        assert!(fast_kept.iter().all(|n| n.latency_ms <= 500));
+        // Slow cascade subscription kept all 3 of its 850-950ms nodes via per-sub fallback.
+        assert_eq!(cascade_kept.len(), 3);
     }
 }

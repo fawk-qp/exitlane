@@ -1,11 +1,13 @@
+use crate::config::{validate_pool_port_capacity, SubscriptionEntry};
 use crate::gui::UserEvent;
-use crate::prober::probe_pool;
-use crate::proxy::NodeRotator;
-use crate::subscription::PoolSlot;
+use crate::subscription::{
+    default_subscription_name, mask_subscription_url, validate_subscription_source,
+};
+use crate::{AppRuntime, ReprobeError};
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tao::event_loop::EventLoopProxy;
@@ -71,8 +73,10 @@ static FLAGS: &[(&str, &[u8])] = &[
 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONTROL_HEAD_BYTES: usize = 8_192;
-const MAX_CONTROL_BODY_BYTES: usize = 8_192;
+const MAX_CONTROL_BODY_BYTES: usize = 65_536;
 const MAX_COOLDOWN_SECS: u64 = 2_592_000;
+const MAX_SUBSCRIPTION_NAME_CHARS: usize = 64;
+const MAX_USER_AGENT_CHARS: usize = 128;
 
 fn flag_svg(path: &str) -> Option<&'static [u8]> {
     let cc = path.strip_prefix("/flags/")?.strip_suffix(".svg")?;
@@ -105,6 +109,96 @@ struct SelectPayload {
     port: u16,
 }
 
+#[derive(Serialize)]
+struct SubscriptionView {
+    id: String,
+    name: String,
+    enabled: bool,
+    url_masked: String,
+    max_latency_ms: Option<u64>,
+    max_nodes: Option<usize>,
+    user_agent: Option<String>,
+    alive_nodes: usize,
+    total_nodes: usize,
+    last_error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AddSubscriptionPayload {
+    #[serde(default)]
+    name: Option<String>,
+    url: String,
+    #[serde(default)]
+    max_latency_ms: Option<u64>,
+    #[serde(default)]
+    max_nodes: Option<usize>,
+    #[serde(default)]
+    user_agent: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpdateSubscriptionPayload {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    max_latency_ms: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    max_nodes: Option<Option<usize>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    user_agent: Option<Option<String>>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DeleteSubscriptionPayload {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct ScopePayload {
+    #[serde(default)]
+    subscription_id: Option<String>,
+}
+
+fn deserialize_double_option<'de, T, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::deserialize(deserializer)?))
+}
+
+fn sanitize_sub_name(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_SUBSCRIPTION_NAME_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn sanitize_user_agent(raw: Option<String>) -> Option<String> {
+    let cleaned: String = raw?
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_USER_AGENT_CHARS)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 pub async fn bind_control(port: u16) -> Result<TcpListener> {
     let addr = (std::net::Ipv4Addr::LOCALHOST, port);
     let listener = TcpListener::bind(addr).await.with_context(|| {
@@ -114,13 +208,9 @@ pub async fn bind_control(port: u16) -> Result<TcpListener> {
     Ok(listener)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn run_control_server(
     listener: TcpListener,
-    rotator: Arc<NodeRotator>,
-    slots: Arc<Vec<PoolSlot>>,
-    probe_timeout_secs: u64,
-    max_latency_ms: u64,
+    runtime: Arc<AppRuntime>,
     shutdown_tx: watch::Sender<bool>,
     mut shutdown: watch::Receiver<bool>,
     gui_proxy: Option<EventLoopProxy<UserEvent>>,
@@ -129,7 +219,6 @@ pub async fn run_control_server(
         .local_addr()
         .context("Could not read control listener address")?
         .port();
-    let reprobe_in_flight = Arc::new(AtomicBool::new(false));
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
@@ -140,21 +229,17 @@ pub async fn run_control_server(
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok((stream, _)) => {
-                        let rot = Arc::clone(&rotator);
-                        let sl = Arc::clone(&slots);
-                        let rpf = Arc::clone(&reprobe_in_flight);
+                        let rt = Arc::clone(&runtime);
                         let stx = shutdown_tx.clone();
+                        let srx = shutdown.clone();
                         let gpx = gui_proxy.clone();
                         tokio::spawn(async move {
                             if let Err(err) = handle_control(
                                 stream,
                                 port,
-                                rot,
-                                sl,
-                                rpf,
-                                probe_timeout_secs,
-                                max_latency_ms,
+                                rt,
                                 stx,
+                                srx,
                                 gpx,
                             )
                             .await
@@ -190,16 +275,40 @@ enum ControlReadError {
     Io(std::io::Error),
 }
 
-#[allow(clippy::too_many_arguments)]
+async fn build_subscription_views(runtime: &AppRuntime) -> Vec<SubscriptionView> {
+    let subs = runtime.cfg.read().await.subscriptions.clone();
+    let stats = runtime.rotator.subscription_stats_snapshot().await;
+    let nodes = runtime.rotator.nodes_snapshot().await;
+    let mut alive_by_sub: HashMap<String, usize> = HashMap::new();
+    for node in nodes {
+        *alive_by_sub.entry(node.subscription_id).or_insert(0) += 1;
+    }
+
+    subs.into_iter()
+        .map(|entry| {
+            let st = stats.get(&entry.id);
+            SubscriptionView {
+                alive_nodes: alive_by_sub.get(&entry.id).copied().unwrap_or(0),
+                total_nodes: st.map(|s| s.total_nodes).unwrap_or(0),
+                last_error: st.and_then(|s| s.last_error.clone()),
+                url_masked: mask_subscription_url(&entry.url),
+                id: entry.id,
+                name: entry.name,
+                enabled: entry.enabled,
+                max_latency_ms: entry.max_latency_ms,
+                max_nodes: entry.max_nodes,
+                user_agent: entry.user_agent,
+            }
+        })
+        .collect()
+}
+
 async fn handle_control(
     mut stream: TcpStream,
     port: u16,
-    rotator: Arc<NodeRotator>,
-    slots: Arc<Vec<PoolSlot>>,
-    reprobe_in_flight: Arc<AtomicBool>,
-    probe_timeout_secs: u64,
-    max_latency_ms: u64,
+    runtime: Arc<AppRuntime>,
     shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
     gui_proxy: Option<EventLoopProxy<UserEvent>>,
 ) -> Result<()> {
     let _ = stream.set_nodelay(true);
@@ -283,6 +392,8 @@ async fn handle_control(
         return write_http_response(&mut stream, "200 OK", mime, None, body, bytes.len()).await;
     }
 
+    let rotator = &runtime.rotator;
+
     match path {
         "/status" => {
             if method != "GET" {
@@ -325,6 +436,485 @@ async fn handle_control(
             }
             let events = rotator.recent_events();
             write_json_value(&mut stream, "200 OK", &json!({ "events": events })).await?;
+        }
+        "/subscriptions" => {
+            if method != "GET" {
+                write_json_error(
+                    &mut stream,
+                    "405 Method Not Allowed",
+                    Some("GET"),
+                    "Method not allowed",
+                )
+                .await?;
+                return Ok(());
+            }
+            let views = build_subscription_views(&runtime).await;
+            write_json_value(&mut stream, "200 OK", &views).await?;
+        }
+        "/subscriptions/add" => {
+            if method != "POST" {
+                write_json_error(
+                    &mut stream,
+                    "405 Method Not Allowed",
+                    Some("POST"),
+                    "Method not allowed",
+                )
+                .await?;
+                return Ok(());
+            }
+            let payload: AddSubscriptionPayload = match serde_json::from_str(&req.body) {
+                Ok(p) => p,
+                Err(_) => {
+                    write_json_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        None,
+                        "Invalid JSON payload (expected {\"url\": \"...\"})",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            let raw_url = payload.url.trim().to_string();
+            if raw_url.is_empty() {
+                write_json_error(
+                    &mut stream,
+                    "400 Bad Request",
+                    None,
+                    "Subscription URL or node list must not be empty",
+                )
+                .await?;
+                return Ok(());
+            }
+            let Ok(_op_guard) = runtime.op_lock.try_lock() else {
+                write_json_error(
+                    &mut stream,
+                    "409 Conflict",
+                    None,
+                    "Another pool reload or reprobe is already in progress",
+                )
+                .await?;
+                return Ok(());
+            };
+
+            let cfg_snapshot = runtime.cfg.read().await.clone();
+            if let Some(limit) = payload.max_nodes {
+                if validate_pool_port_capacity(cfg_snapshot.pool_base_port, limit).is_err() {
+                    write_json_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        None,
+                        "Invalid max_nodes (must be >= 1 and fit within port 65535)",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+            let normalized_ua = sanitize_user_agent(payload.user_agent);
+            let validated = match validate_subscription_source(
+                &cfg_snapshot,
+                &raw_url,
+                normalized_ua.as_deref(),
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(_) => {
+                    write_json_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        None,
+                        "Could not fetch or parse usable proxy nodes from the provided subscription",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+
+            let entry = {
+                let mut cfg = runtime.cfg.write().await;
+                let id = cfg.next_subscription_id();
+                let next_index = cfg.subscriptions.len() + 1;
+                let requested_name = payload
+                    .name
+                    .as_deref()
+                    .map(sanitize_sub_name)
+                    .filter(|s| !s.is_empty());
+                let name = requested_name
+                    .or(validated.detected_title)
+                    .unwrap_or_else(|| default_subscription_name(&raw_url, next_index));
+                let entry = SubscriptionEntry {
+                    id,
+                    name,
+                    url: raw_url,
+                    enabled: true,
+                    user_agent: normalized_ua,
+                    max_latency_ms: payload.max_latency_ms.filter(|&v| v > 0),
+                    max_nodes: payload.max_nodes,
+                };
+                cfg.subscriptions.push(entry.clone());
+                if let Err(err) = cfg.save().await {
+                    cfg.subscriptions.pop();
+                    warn!(error = %err, "Failed to persist config.toml after adding subscription");
+                    write_json_error(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        None,
+                        "Failed to save configuration",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                entry
+            };
+
+            if let Err(err) = runtime.reload_pool_locked(&shutdown_rx).await {
+                warn!(error = %err, "Pool reload after subscription add failed");
+            }
+            let views = build_subscription_views(&runtime).await;
+            let added = views.into_iter().find(|v| v.id == entry.id);
+            let st = rotator.status().await;
+            write_json_value(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "subscription": added,
+                    "parsed_nodes": validated.total_nodes,
+                    "status": st
+                }),
+            )
+            .await?;
+            notify_status(&gui_proxy);
+        }
+        "/subscriptions/update" => {
+            if method != "POST" {
+                write_json_error(
+                    &mut stream,
+                    "405 Method Not Allowed",
+                    Some("POST"),
+                    "Method not allowed",
+                )
+                .await?;
+                return Ok(());
+            }
+            let payload: UpdateSubscriptionPayload = match serde_json::from_str(&req.body) {
+                Ok(p) => p,
+                Err(_) => {
+                    write_json_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        None,
+                        "Invalid JSON payload (expected {\"id\": \"...\"})",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            let target_id = payload.id.trim().to_string();
+            if target_id.is_empty() {
+                write_json_error(
+                    &mut stream,
+                    "400 Bad Request",
+                    None,
+                    "Missing subscription id",
+                )
+                .await?;
+                return Ok(());
+            }
+            let Ok(_op_guard) = runtime.op_lock.try_lock() else {
+                write_json_error(
+                    &mut stream,
+                    "409 Conflict",
+                    None,
+                    "Another pool reload or reprobe is already in progress",
+                )
+                .await?;
+                return Ok(());
+            };
+
+            let cfg_snapshot = runtime.cfg.read().await.clone();
+            let Some(existing_sub) = cfg_snapshot
+                .subscriptions
+                .iter()
+                .find(|s| s.id == target_id)
+                .cloned()
+            else {
+                write_json_error(&mut stream, "404 Not Found", None, "Subscription not found")
+                    .await?;
+                return Ok(());
+            };
+
+            if let Some(Some(limit)) = payload.max_nodes {
+                if validate_pool_port_capacity(cfg_snapshot.pool_base_port, limit).is_err() {
+                    write_json_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        None,
+                        "Invalid max_nodes (must be >= 1 and fit within port 65535)",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+
+            let next_ua_patch = payload.user_agent.map(sanitize_user_agent);
+            let effective_ua_for_validate = match &next_ua_patch {
+                Some(ua) => ua.as_deref(),
+                None => existing_sub.user_agent.as_deref(),
+            };
+            let next_url = payload
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if let Some(ref candidate_url) = next_url {
+                if validate_subscription_source(
+                    &cfg_snapshot,
+                    candidate_url,
+                    effective_ua_for_validate,
+                )
+                .await
+                .is_err()
+                {
+                    write_json_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        None,
+                        "Could not fetch or parse usable proxy nodes from the provided subscription",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+
+            let (needs_reload, renamed_to, disabled_active_scope) = {
+                let mut cfg = runtime.cfg.write().await;
+                let Some(sub) = cfg.subscriptions.iter_mut().find(|s| s.id == target_id) else {
+                    write_json_error(&mut stream, "404 Not Found", None, "Subscription not found")
+                        .await?;
+                    return Ok(());
+                };
+                let prev = sub.clone();
+                let mut needs_reload = false;
+                let mut renamed_to = None;
+
+                if let Some(raw_name) = payload.name {
+                    let clean = sanitize_sub_name(&raw_name);
+                    if !clean.is_empty() && clean != sub.name {
+                        sub.name = clean.clone();
+                        renamed_to = Some(clean);
+                    }
+                }
+                if let Some(enabled) = payload.enabled {
+                    if enabled != sub.enabled {
+                        sub.enabled = enabled;
+                        needs_reload = true;
+                    }
+                }
+                if let Some(new_limit) = payload.max_latency_ms {
+                    let normalized = new_limit.filter(|&v| v > 0);
+                    if normalized != sub.max_latency_ms {
+                        sub.max_latency_ms = normalized;
+                        needs_reload = true;
+                    }
+                }
+                if let Some(new_max_nodes) = payload.max_nodes {
+                    if new_max_nodes != sub.max_nodes {
+                        sub.max_nodes = new_max_nodes;
+                        needs_reload = true;
+                    }
+                }
+                if let Some(new_ua) = next_ua_patch {
+                    if new_ua != sub.user_agent {
+                        sub.user_agent = new_ua;
+                        needs_reload = true;
+                    }
+                }
+                if let Some(new_url) = next_url {
+                    if new_url != sub.url {
+                        sub.url = new_url;
+                        needs_reload = true;
+                    }
+                }
+
+                let disabled_now = !sub.enabled;
+                if let Err(err) = cfg.save().await {
+                    if let Some(orig) = cfg.subscriptions.iter_mut().find(|s| s.id == target_id) {
+                        *orig = prev;
+                    }
+                    warn!(error = %err, "Failed to persist config.toml after subscription update");
+                    write_json_error(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        None,
+                        "Failed to save configuration",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                (needs_reload, renamed_to, disabled_now)
+            };
+
+            if let Some(new_name) = renamed_to {
+                rotator.rename_subscription(&target_id, &new_name).await;
+            }
+            if disabled_active_scope && rotator.active_scope().await.as_deref() == Some(&target_id)
+            {
+                rotator.set_scope(None).await;
+            }
+            if needs_reload {
+                if let Err(err) = runtime.reload_pool_locked(&shutdown_rx).await {
+                    warn!(error = %err, "Pool reload after subscription update failed");
+                }
+            }
+
+            let views = build_subscription_views(&runtime).await;
+            let updated = views.into_iter().find(|v| v.id == target_id);
+            let st = rotator.status().await;
+            write_json_value(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "subscription": updated,
+                    "status": st
+                }),
+            )
+            .await?;
+            notify_status(&gui_proxy);
+        }
+        "/subscriptions/delete" => {
+            if method != "POST" {
+                write_json_error(
+                    &mut stream,
+                    "405 Method Not Allowed",
+                    Some("POST"),
+                    "Method not allowed",
+                )
+                .await?;
+                return Ok(());
+            }
+            let payload: DeleteSubscriptionPayload = match serde_json::from_str(&req.body) {
+                Ok(p) => p,
+                Err(_) => {
+                    write_json_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        None,
+                        "Invalid JSON payload (expected {\"id\": \"...\"})",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            let target_id = payload.id.trim().to_string();
+            if target_id.is_empty() {
+                write_json_error(
+                    &mut stream,
+                    "400 Bad Request",
+                    None,
+                    "Missing subscription id",
+                )
+                .await?;
+                return Ok(());
+            }
+            let Ok(_op_guard) = runtime.op_lock.try_lock() else {
+                write_json_error(
+                    &mut stream,
+                    "409 Conflict",
+                    None,
+                    "Another pool reload or reprobe is already in progress",
+                )
+                .await?;
+                return Ok(());
+            };
+
+            {
+                let mut cfg = runtime.cfg.write().await;
+                let Some(pos) = cfg.subscriptions.iter().position(|s| s.id == target_id) else {
+                    write_json_error(&mut stream, "404 Not Found", None, "Subscription not found")
+                        .await?;
+                    return Ok(());
+                };
+                let removed = cfg.subscriptions.remove(pos);
+                if let Err(err) = cfg.save().await {
+                    cfg.subscriptions.insert(pos, removed);
+                    warn!(error = %err, "Failed to persist config.toml after subscription delete");
+                    write_json_error(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        None,
+                        "Failed to save configuration",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+
+            if rotator.active_scope().await.as_deref() == Some(&target_id) {
+                rotator.set_scope(None).await;
+            }
+            if let Err(err) = runtime.reload_pool_locked(&shutdown_rx).await {
+                warn!(error = %err, "Pool reload after subscription delete failed");
+            }
+            let st = rotator.status().await;
+            write_json_value(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "ok": true,
+                    "status": st
+                }),
+            )
+            .await?;
+            notify_status(&gui_proxy);
+        }
+        "/scope" => {
+            if method != "POST" {
+                write_json_error(
+                    &mut stream,
+                    "405 Method Not Allowed",
+                    Some("POST"),
+                    "Method not allowed",
+                )
+                .await?;
+                return Ok(());
+            }
+            let payload: ScopePayload = match serde_json::from_str(&req.body) {
+                Ok(p) => p,
+                Err(_) => {
+                    write_json_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        None,
+                        "Invalid JSON payload (expected {\"subscription_id\": null | \"sub-1\"})",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            let normalized = payload
+                .subscription_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(ref sub_id) = normalized {
+                let exists = runtime
+                    .cfg
+                    .read()
+                    .await
+                    .subscriptions
+                    .iter()
+                    .any(|s| s.id == *sub_id);
+                if !exists {
+                    write_json_error(&mut stream, "404 Not Found", None, "Subscription not found")
+                        .await?;
+                    return Ok(());
+                }
+            }
+            rotator.set_scope(normalized).await;
+            let st = rotator.status().await;
+            write_json_value(&mut stream, "200 OK", &st).await?;
+            notify_status(&gui_proxy);
         }
         "/hop" => {
             if method != "POST" {
@@ -488,56 +1078,40 @@ async fn handle_control(
                 .await?;
                 return Ok(());
             }
-            if reprobe_in_flight
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                write_json_error(
-                    &mut stream,
-                    "409 Conflict",
-                    None,
-                    "Pool reprobe is already in progress",
-                )
-                .await?;
-                return Ok(());
-            }
-            struct ReprobeGuard(Arc<AtomicBool>);
-            impl Drop for ReprobeGuard {
-                fn drop(&mut self) {
-                    self.0.store(false, Ordering::Release);
-                }
-            }
-            let _reprobe_guard = ReprobeGuard(Arc::clone(&reprobe_in_flight));
-
-            rotator.push_event("REPROBE: scanning pool...");
-            let limited_ips = rotator.active_limited_ips().await;
-            let summary =
-                probe_pool(&slots, probe_timeout_secs, max_latency_ms, &limited_ips).await;
-            let alive_total = summary.alive_total;
-            let unique_count = summary.unique_nodes.len();
-            match rotator.replace_nodes(summary.unique_nodes).await {
-                Ok(chosen) => {
-                    rotator.push_event(format!(
-                        "REPROBE done: {} unique IPs (active {} {} {} ms)",
-                        unique_count, chosen.country, chosen.ip_masked, chosen.latency_ms
-                    ));
+            match runtime.reprobe_pool().await {
+                Ok(outcome) => {
                     let st = rotator.status().await;
                     let resp = json!({
-                        "probed_slots": summary.total_slots,
-                        "alive_total": alive_total,
-                        "unique_ips": unique_count,
+                        "probed_slots": outcome.probed_slots,
+                        "alive_total": outcome.alive_total,
+                        "unique_ips": outcome.unique_ips,
                         "status": st
                     });
                     write_json_value(&mut stream, "200 OK", &resp).await?;
                     notify_status(&gui_proxy);
                 }
-                Err(err) => {
-                    rotator.push_event(format!("REPROBE failed: {}", err));
+                Err(ReprobeError::Busy) => {
+                    write_json_error(
+                        &mut stream,
+                        "409 Conflict",
+                        None,
+                        "Pool reload or reprobe is already in progress",
+                    )
+                    .await?;
+                }
+                Err(ReprobeError::SetupRequired) => {
+                    write_json_error(
+                        &mut stream,
+                        "409 Conflict",
+                        None,
+                        "No active pool configured; add or enable a subscription first",
+                    )
+                    .await?;
+                }
+                Err(ReprobeError::Failed(msg)) => {
                     let st = rotator.status().await;
                     let resp = json!({
-                        "error": err.to_string(),
-                        "probed_slots": summary.total_slots,
-                        "alive_total": alive_total,
+                        "error": msg,
                         "status": st
                     });
                     write_json_value(&mut stream, "503 Service Unavailable", &resp).await?;
@@ -595,7 +1169,7 @@ async fn handle_control(
                 &mut stream,
                 "404 Not Found",
                 None,
-                "Not found. Available: GET /, GET /icon.png, GET /icon.svg, GET /flags/{cc}.svg, GET /status, GET /nodes, GET /logs, POST /hop, POST /select, POST /cooldown/clear, POST /cooldown/set, POST /reprobe, POST /refresh, POST /show, POST /shutdown",
+                "Not found. Available: GET /, GET /status, GET /nodes, GET /logs, GET /subscriptions, POST /subscriptions/add, POST /subscriptions/update, POST /subscriptions/delete, POST /scope, POST /hop, POST /select, POST /cooldown/clear, POST /cooldown/set, POST /reprobe, POST /refresh, POST /show, POST /shutdown",
             )
             .await?;
         }
@@ -916,5 +1490,204 @@ mod tests {
         assert!(head.contains("X-Frame-Options: DENY\r\n"));
         assert!(head.contains("Content-Security-Policy: frame-ancestors 'none'\r\n"));
         assert!(head.contains("X-Content-Type-Options: nosniff\r\n"));
+    }
+
+    #[test]
+    fn update_payload_distinguishes_omitted_vs_null_fields() {
+        let omitted: UpdateSubscriptionPayload = serde_json::from_str(r#"{"id":"sub-1"}"#).unwrap();
+        assert_eq!(omitted.max_latency_ms, None);
+        assert_eq!(omitted.max_nodes, None);
+        assert_eq!(omitted.user_agent, None);
+        assert_eq!(omitted.url, None);
+
+        let cleared: UpdateSubscriptionPayload = serde_json::from_str(
+            r#"{"id":"sub-1","max_latency_ms":null,"max_nodes":null,"user_agent":null}"#,
+        )
+        .unwrap();
+        assert_eq!(cleared.max_latency_ms, Some(None));
+        assert_eq!(cleared.max_nodes, Some(None));
+        assert_eq!(cleared.user_agent, Some(None));
+
+        let set: UpdateSubscriptionPayload = serde_json::from_str(
+            r#"{"id":"sub-1","max_latency_ms":1500,"max_nodes":15,"user_agent":"Happ/4.8.17"}"#,
+        )
+        .unwrap();
+        assert_eq!(set.max_latency_ms, Some(Some(1500)));
+        assert_eq!(set.max_nodes, Some(Some(15)));
+        assert_eq!(set.user_agent, Some(Some("Happ/4.8.17".to_string())));
+    }
+
+    async fn send_raw_http(
+        port: u16,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        let mut stream = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let body_bytes = body.unwrap_or("").as_bytes();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body_bytes.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        if !body_bytes.is_empty() {
+            stream.write_all(body_bytes).await.unwrap();
+        }
+        stream.flush().await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let raw = String::from_utf8(resp).unwrap();
+        let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap();
+        let status = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        (status, resp_body.to_string())
+    }
+
+    #[tokio::test]
+    async fn subscriptions_update_modifies_per_sub_fields_without_leaking_raw_url() {
+        let dir = std::env::temp_dir().join(format!(
+            "exitlane-control-update-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let missing_xray = dir.join("nonexistent-xray.exe");
+        let secret_token = "super-secret-sub-token-xyz";
+        let initial_url = format!("https://provider.example/s/{secret_token}");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "xray_exe = '{}'\n[[subscriptions]]\nid = \"sub-1\"\nname = \"Main\"\nurl = \"{initial_url}\"\nenabled = true\n",
+                missing_xray.display()
+            ),
+        )
+        .unwrap();
+
+        let cfg = crate::config::Config::load(&cfg_path).unwrap();
+        let cooldowns = crate::cooldown::CooldownBook::load(dir.join("cooldowns.json")).await;
+        let policy = crate::cooldown::CooldownPolicy::new("utc_midnight", 21_600).unwrap();
+        let rotator = crate::proxy::NodeRotator::new_empty(cooldowns, policy, false);
+        let runtime = crate::AppRuntime::new(cfg, rotator, None);
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server = tokio::spawn(run_control_server(
+            listener,
+            Arc::clone(&runtime),
+            shutdown_tx.clone(),
+            shutdown_rx,
+            None,
+        ));
+
+        // 1. Update max_nodes, user_agent, max_latency_ms, and rename.
+        let (code, body) = send_raw_http(
+            port,
+            "POST",
+            "/subscriptions/update",
+            Some(
+                r#"{"id":"sub-1","name":"Cascade EU","max_latency_ms":1600,"max_nodes":18,"user_agent":"Happ/4.8.17","url":""}"#,
+            ),
+        )
+        .await;
+        assert_eq!(code, 200, "unexpected body: {body}");
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["subscription"]["name"], "Cascade EU");
+        assert_eq!(parsed["subscription"]["max_latency_ms"], 1600);
+        assert_eq!(parsed["subscription"]["max_nodes"], 18);
+        assert_eq!(parsed["subscription"]["user_agent"], "Happ/4.8.17");
+        assert_eq!(parsed["subscription"]["url_masked"], "provider.example/***");
+        assert!(!body.contains(secret_token));
+
+        // 2. Reject invalid max_nodes (0) and invalid replacement URL.
+        let (code_zero, _) = send_raw_http(
+            port,
+            "POST",
+            "/subscriptions/update",
+            Some(r#"{"id":"sub-1","max_nodes":0}"#),
+        )
+        .await;
+        assert_eq!(code_zero, 400);
+
+        let (code_bad_url, _) = send_raw_http(
+            port,
+            "POST",
+            "/subscriptions/update",
+            Some(r#"{"id":"sub-1","url":"not-a-valid-source"}"#),
+        )
+        .await;
+        assert_eq!(code_bad_url, 400);
+
+        // 3. Replace URL with valid offline vless:// node and reset optional fields to null.
+        let secret_uuid = "11111111-2222-3333-4444-555555555555";
+        let secret_ip = "203.0.113.77";
+        let new_uri = format!("vless://{secret_uuid}@{secret_ip}:443?security=tls");
+        let update_body = serde_json::json!({
+            "id": "sub-1",
+            "url": new_uri,
+            "max_latency_ms": null,
+            "max_nodes": null,
+            "user_agent": ""
+        })
+        .to_string();
+        let (code_url, _) =
+            send_raw_http(port, "POST", "/subscriptions/update", Some(&update_body)).await;
+        assert_eq!(code_url, 200);
+
+        // 4. Verify GET /subscriptions exposes max_nodes/user_agent and NEVER raw URL/UUID/IP,
+        //    and GET /status exposes read-only proxy_port.
+        let (code_st, st_body) = send_raw_http(port, "GET", "/status", None).await;
+        assert_eq!(code_st, 200);
+        let st_json: serde_json::Value = serde_json::from_str(&st_body).unwrap();
+        assert_eq!(st_json["proxy_port"], 41987);
+
+        let (code_get, get_body) = send_raw_http(port, "GET", "/subscriptions", None).await;
+        assert_eq!(code_get, 200);
+        assert!(!get_body.contains(secret_token));
+        assert!(!get_body.contains(secret_uuid));
+        assert!(!get_body.contains(secret_ip));
+        let subs: serde_json::Value = serde_json::from_str(&get_body).unwrap();
+        assert_eq!(subs[0]["name"], "Cascade EU");
+        assert_eq!(subs[0]["url_masked"], "manual");
+        assert!(subs[0]["max_latency_ms"].is_null());
+        assert!(subs[0]["max_nodes"].is_null());
+        assert!(subs[0]["user_agent"].is_null());
+
+        // Verify persisted on disk.
+        let reloaded = crate::config::Config::load(&cfg_path).unwrap();
+        assert_eq!(reloaded.subscriptions[0].url, new_uri);
+        assert_eq!(reloaded.subscriptions[0].max_nodes, None);
+        assert_eq!(reloaded.subscriptions[0].user_agent, None);
+
+        let _ = shutdown_tx.send(true);
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_html_has_no_innerhtml_or_external_cdn() {
+        let html = std::str::from_utf8(UI_HTML).unwrap();
+        assert!(!html.contains("innerHTML"));
+        assert!(!html.contains("outerHTML"));
+        assert!(!html.contains("insertAdjacentHTML"));
+        assert!(!html.contains("src=\"http"));
+        assert!(!html.contains("href=\"http"));
+        assert!(html.contains("setup-view"));
+        assert!(html.contains("subs-modal"));
     }
 }

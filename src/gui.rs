@@ -49,7 +49,7 @@ pub enum UserEvent {
 /// thread. The Tokio backend lives on its own thread with its own runtime.
 pub fn run(config_path: Option<PathBuf>) -> Result<()> {
     let cfg_path = config_path.unwrap_or_else(Config::resolve_default_path);
-    let cfg = match Config::load(&cfg_path) {
+    let cfg = match Config::load_or_default(&cfg_path) {
         Ok(cfg) => cfg,
         Err(err) => {
             show_error(&format!("Failed to load configuration:\n{err:#}"));

@@ -17,14 +17,17 @@ use clap::{Parser, Subcommand};
 use config::Config;
 use gui::UserEvent;
 use opencode_service::ServiceHookGuard;
-use std::collections::{BTreeMap, HashSet};
+use proxy::SubscriptionRuntimeStats;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
+use subscription::PoolSlot;
 use tao::event_loop::EventLoopProxy;
 use tokio::process::Command;
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex, RwLock};
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -44,7 +47,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Fetch subscription, start temporary Xray pool, probe nodes, and print summary table
+    /// Fetch subscriptions, start temporary Xray pool, probe nodes, and print summary table
     Probe,
     /// Run Xray pool, HTTP/HTTPS proxy, log watcher, and control server without a window
     Start,
@@ -68,6 +71,346 @@ pub struct BackendUi {
     pub proxy: EventLoopProxy<UserEvent>,
     pub shutdown_tx: watch::Sender<bool>,
     pub shutdown_rx: watch::Receiver<bool>,
+}
+
+struct ActiveDataPlane {
+    shutdown_tx: watch::Sender<bool>,
+    xray_handle: JoinHandle<()>,
+    proxy_handle: JoinHandle<()>,
+    watcher_handle: JoinHandle<()>,
+}
+
+impl ActiveDataPlane {
+    async fn stop(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if tokio::time::timeout(Duration::from_secs(4), async {
+            if !self.proxy_handle.is_finished() {
+                let _ = (&mut self.proxy_handle).await;
+            }
+            let _ = (&mut self.watcher_handle).await;
+            let _ = (&mut self.xray_handle).await;
+        })
+        .await
+        .is_err()
+        {
+            self.proxy_handle.abort();
+            self.watcher_handle.abort();
+            self.xray_handle.abort();
+        }
+    }
+}
+
+pub enum ReprobeError {
+    Busy,
+    SetupRequired,
+    Failed(String),
+}
+
+pub struct ReprobeOutcome {
+    pub probed_slots: usize,
+    pub alive_total: usize,
+    pub unique_ips: usize,
+}
+
+pub struct AppRuntime {
+    pub cfg: RwLock<Config>,
+    pub rotator: Arc<proxy::NodeRotator>,
+    slots: RwLock<Vec<PoolSlot>>,
+    /// Single lock serializing `reload_pool`, `reprobe_pool`, and subscription mutations.
+    pub op_lock: Mutex<()>,
+    plane: Mutex<Option<ActiveDataPlane>>,
+    hook_guard: Mutex<ServiceHookGuard>,
+    gui_proxy: Option<EventLoopProxy<UserEvent>>,
+}
+
+impl AppRuntime {
+    pub(crate) fn new(
+        cfg: Config,
+        rotator: Arc<proxy::NodeRotator>,
+        gui_proxy: Option<EventLoopProxy<UserEvent>>,
+    ) -> Arc<Self> {
+        rotator.set_proxy_port(cfg.proxy_port);
+        let hook_guard = ServiceHookGuard::new(cfg.opencode_cli_exe.clone());
+        Arc::new(Self {
+            cfg: RwLock::new(cfg),
+            rotator,
+            slots: RwLock::new(Vec::new()),
+            op_lock: Mutex::new(()),
+            plane: Mutex::new(None),
+            hook_guard: Mutex::new(hook_guard),
+            gui_proxy,
+        })
+    }
+
+    pub async fn reload_pool_locked(&self, shutdown_rx: &watch::Receiver<bool>) -> Result<()> {
+        let cfg = self.cfg.read().await.clone();
+        let xray_found = cfg.xray_found();
+        let enabled = cfg.enabled_subscriptions();
+
+        if enabled.is_empty() || !xray_found {
+            self.stop_plane_and_unhook().await;
+            self.slots.write().await.clear();
+            let mut stats = HashMap::new();
+            for sub in &cfg.subscriptions {
+                stats.insert(
+                    sub.id.clone(),
+                    SubscriptionRuntimeStats {
+                        total_nodes: 0,
+                        last_error: if !xray_found && sub.enabled {
+                            Some("xray.exe not found".to_string())
+                        } else {
+                            None
+                        },
+                    },
+                );
+            }
+            self.rotator.set_subscription_stats(stats).await;
+            self.rotator.enter_setup_mode(xray_found).await;
+            if enabled.is_empty() {
+                info!("Running in setup mode (no enabled subscriptions)");
+            } else {
+                warn!("Running in setup mode (xray.exe not found)");
+            }
+            self.notify_status();
+            return Ok(());
+        }
+
+        let report = {
+            let mut cancel_rx = shutdown_rx.clone();
+            tokio::select! {
+                res = subscription::fetch_and_build_pool(&cfg) => res,
+                _ = wait_until_shutdown(&mut cancel_rx) => {
+                    anyhow::bail!("Shutdown requested during pool reload");
+                }
+            }
+        };
+
+        let report = match report {
+            Ok(r) => r,
+            Err(err) => {
+                let mut stats = self.rotator.subscription_stats_snapshot().await;
+                for sub in &enabled {
+                    stats
+                        .entry(sub.id.clone())
+                        .or_default()
+                        .last_error
+                        .get_or_insert_with(|| "Failed to load subscription".to_string());
+                }
+                self.rotator.set_subscription_stats(stats).await;
+                self.rotator
+                    .set_setup_state(self.rotator.try_current().await.is_none(), xray_found);
+                return Err(err);
+            }
+        };
+
+        info!(
+            format = %report.format,
+            parsed = report.total_parsed,
+            pool_size = report.pool_size,
+            "Subscriptions loaded and xray pool config generated"
+        );
+
+        let mut stats = HashMap::new();
+        for meta in &report.subscription_meta {
+            stats.insert(
+                meta.id.clone(),
+                SubscriptionRuntimeStats {
+                    total_nodes: meta.total_nodes,
+                    last_error: meta.last_error.clone(),
+                },
+            );
+        }
+        self.rotator.set_subscription_stats(stats).await;
+
+        let first_port = report
+            .slots
+            .first()
+            .map(|s| s.local_port)
+            .context("No pool slots generated")?;
+
+        // Stop any existing data plane (and its own child xray.exe) before binding ports again.
+        if let Some(old_plane) = self.plane.lock().await.take() {
+            old_plane.stop().await;
+        }
+
+        let proxy_listener = proxy::bind_proxy(cfg.proxy_port).await?;
+
+        let mut xray_proc =
+            xray::XrayProcess::spawn(&cfg.xray_exe, &report.pool_config_path, first_port).await?;
+
+        let limited_ips = self.rotator.active_limited_ips().await;
+        let summary = {
+            let mut cancel_rx = shutdown_rx.clone();
+            tokio::select! {
+                summary = prober::probe_pool(&report.slots, cfg.probe_timeout_secs, cfg.max_latency_ms, &limited_ips) => summary,
+                _ = wait_until_shutdown(&mut cancel_rx) => {
+                    xray_proc.shutdown().await;
+                    anyhow::bail!("Shutdown requested during initial probe");
+                }
+            }
+        };
+
+        if summary.unique_nodes.is_empty() {
+            xray_proc.shutdown().await;
+            self.slots.write().await.clear();
+            self.rotator.enter_setup_mode(xray_found).await;
+            self.notify_status();
+            anyhow::bail!(
+                "No live nodes found after probing {} slots",
+                summary.total_slots
+            );
+        }
+
+        let alive_total = summary.alive_total;
+        let unique_count = summary.unique_nodes.len();
+        let chosen = self.rotator.replace_nodes(summary.unique_nodes).await?;
+        self.rotator.set_setup_state(false, xray_found);
+        self.rotator.set_xray_alive(true);
+        *self.slots.write().await = report.slots;
+
+        info!(
+            alive = alive_total,
+            unique_ips = unique_count,
+            active_country = %chosen.country,
+            active_ip = %chosen.ip_masked,
+            active_latency_ms = chosen.latency_ms,
+            "Pool probe completed"
+        );
+        self.rotator.push_event(format!(
+            "START: {alive_total} alive / {unique_count} unique IPs; active {} {} ({} ms)",
+            chosen.country, chosen.ip_masked, chosen.latency_ms
+        ));
+
+        let (plane_shutdown_tx, plane_shutdown_rx) = watch::channel(false);
+        let xray_handle = tokio::spawn(xray::run_xray_supervisor(
+            xray_proc,
+            cfg.xray_exe.clone(),
+            report.pool_config_path.clone(),
+            first_port,
+            Arc::clone(&self.rotator),
+            plane_shutdown_rx.clone(),
+        ));
+        let proxy_rotator = Arc::clone(&self.rotator);
+        let proxy_port = cfg.proxy_port;
+        let control_port = cfg.control_port;
+        let proxy_rx = plane_shutdown_rx.clone();
+        let proxy_handle = tokio::spawn(async move {
+            if let Err(err) = proxy::run_proxy(
+                proxy_listener,
+                proxy_rotator,
+                proxy_port,
+                control_port,
+                proxy_rx,
+            )
+            .await
+            {
+                warn!(error = %err, "Proxy server task ended unexpectedly");
+            }
+        });
+        let watcher_handle = tokio::spawn(watcher::run_log_watcher(
+            cfg.log_path.clone(),
+            cfg.cooldown_secs,
+            Arc::clone(&self.rotator),
+            plane_shutdown_rx,
+        ));
+
+        *self.plane.lock().await = Some(ActiveDataPlane {
+            shutdown_tx: plane_shutdown_tx,
+            xray_handle,
+            proxy_handle,
+            watcher_handle,
+        });
+
+        if cfg.auto_hook_service {
+            let mut guard = self.hook_guard.lock().await;
+            if !guard.is_armed() {
+                guard.arm();
+                match opencode_service::enable_proxy(&cfg.opencode_cli_exe, cfg.proxy_port).await {
+                    Ok(()) => {
+                        self.rotator.set_hooked(true);
+                        self.rotator.push_event(format!(
+                            "HOOK: OpenCode service on port {}",
+                            cfg.proxy_port
+                        ));
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "Failed to auto-hook OpenCode service; continuing");
+                        self.rotator.push_event("HOOK failed");
+                    }
+                }
+            }
+        }
+
+        self.notify_status();
+        Ok(())
+    }
+
+    pub async fn reprobe_pool(&self) -> std::result::Result<ReprobeOutcome, ReprobeError> {
+        let Ok(_guard) = self.op_lock.try_lock() else {
+            return Err(ReprobeError::Busy);
+        };
+        let slots = self.slots.read().await.clone();
+        if slots.is_empty() {
+            return Err(ReprobeError::SetupRequired);
+        }
+        let (probe_timeout_secs, max_latency_ms) = {
+            let cfg = self.cfg.read().await;
+            (cfg.probe_timeout_secs, cfg.max_latency_ms)
+        };
+        self.rotator.push_event("REPROBE: scanning pool...");
+        let limited_ips = self.rotator.active_limited_ips().await;
+        let summary =
+            prober::probe_pool(&slots, probe_timeout_secs, max_latency_ms, &limited_ips).await;
+        let alive_total = summary.alive_total;
+        let unique_count = summary.unique_nodes.len();
+        match self.rotator.replace_nodes(summary.unique_nodes).await {
+            Ok(chosen) => {
+                self.rotator.push_event(format!(
+                    "REPROBE done: {} unique IPs (active {} {} {} ms)",
+                    unique_count, chosen.country, chosen.ip_masked, chosen.latency_ms
+                ));
+                self.notify_status();
+                Ok(ReprobeOutcome {
+                    probed_slots: summary.total_slots,
+                    alive_total,
+                    unique_ips: unique_count,
+                })
+            }
+            Err(err) => {
+                self.rotator.push_event(format!("REPROBE failed: {}", err));
+                self.notify_status();
+                Err(ReprobeError::Failed(err.to_string()))
+            }
+        }
+    }
+
+    async fn stop_plane_and_unhook(&self) {
+        let old_plane = self.plane.lock().await.take();
+        let unhook_fut = async {
+            let mut guard = self.hook_guard.lock().await;
+            if let Err(err) = guard.unhook().await {
+                warn!(error = %err, "Failed to unhook OpenCode service");
+            } else {
+                self.rotator.set_hooked(false);
+            }
+        };
+        let plane_fut = async {
+            if let Some(plane) = old_plane {
+                plane.stop().await;
+            }
+        };
+        tokio::join!(unhook_fut, plane_fut);
+    }
+
+    pub async fn stop_all(&self) {
+        self.stop_plane_and_unhook().await;
+    }
+
+    pub fn notify_status(&self) {
+        if let Some(proxy) = &self.gui_proxy {
+            let _ = proxy.send_event(UserEvent::StatusChanged);
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -113,7 +456,7 @@ fn attach_parent_console() {
 
 async fn run_command(config_path: Option<PathBuf>, command: Commands) -> Result<()> {
     let cfg_path = config_path.unwrap_or_else(Config::resolve_default_path);
-    let cfg = Config::load(&cfg_path)?;
+    let cfg = Config::load_or_default(&cfg_path)?;
 
     match command {
         Commands::Probe => cmd_probe(&cfg).await,
@@ -157,7 +500,7 @@ async fn cmd_probe(cfg: &Config) -> Result<()> {
     println!("Probed pool slots   : {}", summary.total_slots);
     println!("Alive slots         : {}", summary.alive_total);
     println!(
-        "Unique live IPs     : {} (after <={} ms filter; {} total unique)",
+        "Unique live IPs     : {} (after <={} ms per-sub filter; {} total unique)",
         summary.unique_nodes.len(),
         cfg.max_latency_ms,
         summary.unique_before_filter
@@ -215,33 +558,8 @@ pub(crate) async fn cmd_start(cfg: &Config, ui: Option<BackendUi>) -> Result<()>
     };
     let gui_proxy = ui.as_ref().map(|ui| ui.proxy.clone());
 
-    // Bind before a second instance can overwrite the running pool.
-    let proxy_listener = proxy::bind_proxy(cfg.proxy_port).await?;
+    // Bind control port first so a second instance fails fast before touching state.
     let control_listener = control::bind_control(cfg.control_port).await?;
-
-    let report = {
-        let mut startup_rx = shutdown_rx.clone();
-        tokio::select! {
-            res = subscription::fetch_and_build_pool(cfg) => res?,
-            _ = wait_until_shutdown(&mut startup_rx) => {
-                info!("Shutdown requested during startup");
-                notify_quit(&gui_proxy);
-                return Ok(());
-            }
-        }
-    };
-    info!(
-        format = %report.format,
-        parsed = report.total_parsed,
-        pool_size = report.pool_size,
-        "Subscription loaded and xray pool config generated"
-    );
-
-    let first_port = report
-        .slots
-        .first()
-        .map(|s| s.local_port)
-        .context("No pool slots generated")?;
 
     let cooldown_policy =
         cooldown::CooldownPolicy::new(&cfg.zen_cooldown_mode, cfg.zen_cooldown_default_secs)?;
@@ -252,110 +570,42 @@ pub(crate) async fn cmd_start(cfg: &Config, ui: Option<BackendUi>) -> Result<()>
         "Loading cooldown state"
     );
     let cooldowns = cooldown::CooldownBook::load(cooldown_path).await;
-    let limited_ips: HashSet<String> = cooldowns
-        .active_filtered(cooldown::unix_now())
-        .into_keys()
-        .collect();
+    let rotator = proxy::NodeRotator::new_empty(cooldowns, cooldown_policy, cfg.xray_found());
+    let runtime = AppRuntime::new(cfg.clone(), Arc::clone(&rotator), gui_proxy.clone());
 
-    let mut xray_proc =
-        xray::XrayProcess::spawn(&cfg.xray_exe, &report.pool_config_path, first_port).await?;
-
-    let summary = {
-        let mut startup_rx = shutdown_rx.clone();
-        tokio::select! {
-            summary = prober::probe_pool(&report.slots, cfg.probe_timeout_secs, cfg.max_latency_ms, &limited_ips) => summary,
-            _ = wait_until_shutdown(&mut startup_rx) => {
-                xray_proc.shutdown().await;
+    // Initial pool load (no-op into setup_required=true if 0 enabled subscriptions or missing xray.exe).
+    {
+        let _guard = runtime.op_lock.lock().await;
+        if let Err(err) = runtime.reload_pool_locked(&shutdown_rx).await {
+            if *shutdown_rx.borrow() {
                 info!("Shutdown requested during startup");
                 notify_quit(&gui_proxy);
                 return Ok(());
             }
+            // Fail fast on proxy port conflict; otherwise stay alive in control UI so user can manage subscriptions.
+            if err.to_string().contains("Could not bind proxy port") {
+                return Err(err);
+            }
+            warn!(error = %err, "Initial pool load failed; staying up in setup/control mode");
+            rotator.set_setup_state(true, cfg.xray_found());
+            rotator.push_event("ERROR: Не удалось загрузить пул подписок");
         }
-    };
-    if summary.unique_nodes.is_empty() {
-        xray_proc.shutdown().await;
-        anyhow::bail!(
-            "No live nodes found after probing {} slots",
-            summary.total_slots
-        );
     }
 
-    let alive_total = summary.alive_total;
-    let unique_count = summary.unique_nodes.len();
-
-    let rotator = proxy::NodeRotator::new(summary.unique_nodes, cooldowns, cooldown_policy)?;
-    let first = rotator.current().await;
-    info!(
-        alive = alive_total,
-        unique_ips = unique_count,
-        active_country = %first.country,
-        active_ip = %first.ip_masked,
-        active_latency_ms = first.latency_ms,
-        "Initial probe completed"
-    );
-    rotator.push_event(format!(
-        "START: {alive_total} alive / {unique_count} unique IPs; active {} {} ({} ms)",
-        first.country, first.ip_masked, first.latency_ms
-    ));
-    let slots = Arc::new(report.slots);
-
-    let mut xray_handle = tokio::spawn(xray::run_xray_supervisor(
-        xray_proc,
-        cfg.xray_exe.clone(),
-        report.pool_config_path.clone(),
-        first_port,
-        Arc::clone(&rotator),
-        shutdown_rx.clone(),
-    ));
-    let mut proxy_handle = tokio::spawn(proxy::run_proxy(
-        proxy_listener,
-        Arc::clone(&rotator),
-        cfg.proxy_port,
-        cfg.control_port,
-        shutdown_rx.clone(),
-    ));
     let mut control_handle = tokio::spawn(control::run_control_server(
         control_listener,
-        Arc::clone(&rotator),
-        Arc::clone(&slots),
-        cfg.probe_timeout_secs,
-        cfg.max_latency_ms,
+        Arc::clone(&runtime),
         shutdown_tx.clone(),
         shutdown_rx.clone(),
         gui_proxy.clone(),
-    ));
-    let mut watcher_handle = tokio::spawn(watcher::run_log_watcher(
-        cfg.log_path.clone(),
-        cfg.cooldown_secs,
-        Arc::clone(&rotator),
-        shutdown_rx.clone(),
     ));
 
     if let Some(proxy) = &gui_proxy {
         let _ = proxy.send_event(UserEvent::ControlReady);
     }
 
-    let mut hook_guard = ServiceHookGuard::new(cfg.opencode_cli_exe.clone());
-    if cfg.auto_hook_service {
-        hook_guard.arm();
-        match opencode_service::enable_proxy(&cfg.opencode_cli_exe, cfg.proxy_port).await {
-            Ok(()) => {
-                rotator.set_hooked(true);
-                rotator.push_event(format!("HOOK: OpenCode service on port {}", cfg.proxy_port));
-            }
-            Err(err) => {
-                warn!(error = %err, "Failed to auto-hook OpenCode service; continuing");
-                rotator.push_event("HOOK failed");
-            }
-        }
-    }
-
     let sig = tokio::select! {
         sig = wait_for_shutdown(shutdown_rx.clone()) => sig,
-        res = &mut proxy_handle => {
-            warn!("Proxy server task ended unexpectedly: {:?}", res);
-            "proxy_task_ended"
-        }
         res = &mut control_handle => {
             warn!("Control server task ended unexpectedly: {:?}", res);
             "control_task_ended"
@@ -363,35 +613,19 @@ pub(crate) async fn cmd_start(cfg: &Config, ui: Option<BackendUi>) -> Result<()>
     };
     info!(signal = sig, "Shutting down");
 
-    // Signal all background tasks immediately so sockets and child xray.exe close
-    // in parallel with unhooking the OpenCode service.
+    // Signal shutdown immediately and tear down data plane + OpenCode hook in parallel.
     let _ = shutdown_tx.send(true);
 
-    let (unhook_res, tasks_res) = tokio::join!(
-        hook_guard.unhook(),
+    let (_, control_res) = tokio::join!(
+        runtime.stop_all(),
         tokio::time::timeout(Duration::from_secs(4), async {
-            if !proxy_handle.is_finished() {
-                let _ = (&mut proxy_handle).await;
-            }
             if !control_handle.is_finished() {
                 let _ = (&mut control_handle).await;
             }
-            let _ = (&mut watcher_handle).await;
-            let _ = (&mut xray_handle).await;
         })
     );
-
-    if let Err(err) = unhook_res {
-        warn!(error = %err, "Failed to unhook OpenCode service during shutdown");
-    } else {
-        rotator.set_hooked(false);
-    }
-
-    if tasks_res.is_err() {
-        proxy_handle.abort();
+    if control_res.is_err() {
         control_handle.abort();
-        watcher_handle.abort();
-        xray_handle.abort();
     }
 
     info!("Stopped cleanly");

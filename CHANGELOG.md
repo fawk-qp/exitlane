@@ -2,6 +2,17 @@
 
 All notable changes to ExitLane are documented in this file.
 
+## 0.4.0
+
+### Added
+- Zero-config onboarding screen in the Web UI (`setup_required` mode): paste a subscription URL (`https://...`) or multiline node URI list (`vless://`, `vmess://`, `trojan://`, `ss://`) directly on first launch without editing `config.toml`, plus a calm guidance card when `xray.exe` is missing.
+- Multi-subscription support (`[[subscriptions]]` in `config.toml` with backwards-compatible migration from legacy `subscription_url`), fair slot allocation with per-subscription `max_nodes` caps and remainder redistribution, per-subscription latency thresholds (`max_latency_ms` for cascades), per-subscription `user_agent` (`Авто` / `Happ` / `v2rayN` / `Свой`), optional in-place URL replacement, and automatic `Profile-Title` detection.
+- Subscription management API (`GET /subscriptions`, `POST /subscriptions/add`, `POST /subscriptions/update`, `POST /subscriptions/delete`, `POST /scope`) with atomic `config.toml` saving, rename without unnecessary pool reload, and read-only `proxy_port` in `GET /status`.
+- Full-width 3-column desktop dashboard (`>= 1360px`) with dedicated **«Подписки»**, **«Квота и лимиты»** (quota bar, live `00:00 UTC` countdown, per-IP reset), **«Доступные узлы»**, **«Подключение»** (one-click proxy URL copy, OpenCode hook & Xray core status), and **«Журнал событий»** (category filter chips), while keeping the 2-column (`920–1359px`) and 1-column (`< 920px`) layouts.
+- Interactive node list sorting (`Пинг ↑`, `Пинг ↓`, `Страна А–Я`, `Подписка`, `Порт ↑`) persisted in `localStorage` with rate-limited nodes pinned to the bottom, rotation scope switcher (`Ротация: Текущая / Все`), and unified Russian technical UI copy.
+- Automatic path discovery for `xray.exe` (`./xray.exe`, `./runtime/xray.exe`, Happ, v2rayN, `PATH`) and OpenCode Desktop/CLI paths.
+- GitHub Actions release workflow now downloads, SHA-256-verifies, and bundles the pinned official `XTLS/Xray-core` (`v26.12.22`, MPL-2.0) alongside `CHANGELOG.md` and `docs/screenshot.png` in `exitlane-win64.zip`.
+
 ## 0.3.0
 
 ### Added

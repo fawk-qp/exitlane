@@ -199,7 +199,9 @@ pub async fn run_log_watcher(
                 }
 
                 if let Some(reset) = pending_reset {
-                    let token = rotator.active_token().await;
+                    let Some(token) = rotator.active_token().await else {
+                        continue;
+                    };
                     if debouncer.is_duplicate(&token) {
                         warn!(
                             country = %token.country,

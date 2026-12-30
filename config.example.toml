@@ -1,6 +1,8 @@
-subscription_url = ""
-# Set subscription_user_agent if your provider requires a specific client.
-xray_exe = '%PROGRAMFILES%\FlyFrogLLC\Happ\core\xray.exe'
+# ExitLane configuration example
+# You do NOT need to edit this file manually on first launch:
+# just run exitlane.exe and paste your subscription link or node list in the UI.
+# ExitLane will create and update config.toml automatically.
+
 runtime_dir = 'runtime'
 proxy_port = 41987
 control_port = 41988
@@ -9,11 +11,33 @@ max_nodes = 60
 max_latency_ms = 500
 probe_timeout_secs = 4
 cooldown_secs = 25
+
 # Personal per-IP cooldown after OpenCode Zen/Free limit errors.
 # zen_cooldown_mode: "utc_midnight" (until next 00:00 UTC) or "fixed" (seconds).
 zen_cooldown_mode = "utc_midnight"
 zen_cooldown_default_secs = 21600
-log_path = '%USERPROFILE%\.local\share\opencode\log\opencode.log'
-opencode_exe = '%LOCALAPPDATA%\Programs\ai.opencode.desktop\opencode-desktop.exe'
-opencode_cli_exe = '%LOCALAPPDATA%\Programs\ai.opencode.desktop\opencode-cli.exe'
 auto_hook_service = true
+
+# Optional paths (auto-detected if omitted):
+# xray_exe searches ./xray.exe, ./runtime/xray.exe, Happ, v2rayN, and PATH.
+# xray_exe = 'xray.exe'
+# log_path = '%USERPROFILE%\.local\share\opencode\log\opencode.log'
+# opencode_exe = '%LOCALAPPDATA%\Programs\ai.opencode.desktop\opencode-desktop.exe'
+# opencode_cli_exe = '%LOCALAPPDATA%\Programs\ai.opencode.desktop\opencode-cli.exe'
+# subscription_user_agent = 'ExitLane/0.4.0'
+
+# Multiple subscriptions (legacy single `subscription_url = "..."` is still supported):
+# [[subscriptions]]
+# id = "sub-1"
+# name = "Main"
+# url = "https://example.com/sub/your-token"
+# enabled = true
+#
+# [[subscriptions]]
+# id = "sub-2"
+# name = "Cascade"
+# url = "https://example.com/sub/cascade-token"
+# enabled = true
+# max_latency_ms = 1500
+# max_nodes = 20
+# user_agent = "Happ/4.8.17"

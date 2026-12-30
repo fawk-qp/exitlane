@@ -33,6 +33,10 @@ impl ServiceHookGuard {
         self.armed = true;
     }
 
+    pub fn is_armed(&self) -> bool {
+        self.armed
+    }
+
     pub async fn unhook(&mut self) -> Result<()> {
         if !self.armed {
             return Ok(());
