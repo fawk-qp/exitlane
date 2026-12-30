@@ -670,7 +670,7 @@ mod tests {
         .unwrap();
         let cfg = Config::load(&config_path).unwrap();
         assert_eq!(cfg.runtime_dir, dir.join("runtime"));
-        assert!(exe_dir().is_some());
+        assert_eq!(super::exe_dir().as_ref(), Some(&exe_dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1129,57 +1129,63 @@ pub fn normalize_outbound_for_xray(ob: &mut Value, use_flat_settings: bool) {
         }
     } else {
         match proto.as_str() {
-            "vless" | "vmess" => {
-                if !settings.contains_key("vnext")
-                    && settings.contains_key("address")
-                    && settings.contains_key("port")
-                {
-                    let mut server = Map::new();
-                    if let Some(addr) = settings.remove("address") {
-                        server.insert("address".to_string(), addr);
-                    }
-                    if let Some(port) = settings.remove("port") {
-                        server.insert("port".to_string(), port);
-                    }
-                    let mut user = Map::new();
-                    for key in VNEXT_USER_KEYS.split_whitespace() {
-                        if let Some(val) = settings.remove(key) {
-                            user.insert(key.to_string(), val);
-                        }
-                    }
-                    if proto == "vless" {
-                        let has_enc = user
-                            .get("encryption")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| !s.trim().is_empty());
-                        if !has_enc {
-                            user.insert("encryption".to_string(), Value::from("none"));
-                        }
-                    }
-                    let users = Value::Array(vec![Value::Object(user)]);
-                    server.insert("users".to_string(), users);
-                    let vnext = Value::Array(vec![Value::Object(server)]);
-                    settings.insert("vnext".to_string(), vnext);
-                }
-            }
-            "trojan" | "shadowsocks" => {
-                if !settings.contains_key("servers")
-                    && settings.contains_key("address")
-                    && settings.contains_key("port")
-                {
-                    let mut server = Map::new();
-                    for key in SERVER_KEYS.split_whitespace() {
-                        if let Some(val) = settings.remove(key) {
-                            server.insert(key.to_string(), val);
-                        }
-                    }
-                    let servers = Value::Array(vec![Value::Object(server)]);
-                    settings.insert("servers".to_string(), servers);
-                }
-            }
+            "vless" | "vmess" => normalize_flat_to_vnext(settings, proto == "vless"),
+            "trojan" | "shadowsocks" => normalize_flat_to_servers(settings),
             _ => {}
         }
     }
+}
+
+fn normalize_flat_to_vnext(settings: &mut Map<String, Value>, is_vless: bool) {
+    if settings.contains_key("vnext")
+        || !settings.contains_key("address")
+        || !settings.contains_key("port")
+    {
+        return;
+    }
+    let mut server = Map::new();
+    if let Some(addr) = settings.remove("address") {
+        server.insert("address".to_string(), addr);
+    }
+    if let Some(port) = settings.remove("port") {
+        server.insert("port".to_string(), port);
+    }
+    let mut user = Map::new();
+    for key in VNEXT_USER_KEYS.split_whitespace() {
+        if let Some(val) = settings.remove(key) {
+            user.insert(key.to_string(), val);
+        }
+    }
+    if is_vless {
+        let has_enc = user
+            .get("encryption")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_enc {
+            user.insert("encryption".to_string(), Value::from("none"));
+        }
+    }
+    let users = Value::Array(vec![Value::Object(user)]);
+    server.insert("users".to_string(), users);
+    let vnext = Value::Array(vec![Value::Object(server)]);
+    settings.insert("vnext".to_string(), vnext);
+}
+
+fn normalize_flat_to_servers(settings: &mut Map<String, Value>) {
+    if settings.contains_key("servers")
+        || !settings.contains_key("address")
+        || !settings.contains_key("port")
+    {
+        return;
+    }
+    let mut server = Map::new();
+    for key in SERVER_KEYS.split_whitespace() {
+        if let Some(val) = settings.remove(key) {
+            server.insert(key.to_string(), val);
+        }
+    }
+    let servers = Value::Array(vec![Value::Object(server)]);
+    settings.insert("servers".to_string(), servers);
 }
 
 fn sanitize_outbound(ob: &mut Value, new_tag: &str, use_flat_settings: bool) {
