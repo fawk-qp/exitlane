@@ -976,6 +976,18 @@ function uaLabelShort(ua) {
   return ua.length > 14 ? ua.slice(0, 14) + '…' : ua;
 }
 function apiErrorText(err, fallback) {
+  const detail = typeof err?.detail === 'string' ? err.detail.trim() : '';
+  if (detail) {
+    if (/encrypted happ:\/\/crypt/i.test(detail)) return 'Подписка вернула зашифрованный формат happ://crypt (не поддерживается).';
+    const httpMatch = detail.match(/returned HTTP (\d{3})/i);
+    if (httpMatch) return `Сервер подписки вернул HTTP ${httpMatch[1]}.`;
+    if (/timed out/i.test(detail)) return 'Таймаут при загрузке подписки.';
+    if (/response is empty/i.test(detail)) return 'Сервер подписки вернул пустой ответ.';
+    if (/no usable proxy/i.test(detail)) return 'В подписке не найдено подходящих узлов.';
+    if (/invalid max_nodes/i.test(detail)) return 'Неверный лимит слотов (от 1 до 65535).';
+    if (/already in progress/i.test(detail)) return 'Операция уже выполняется (обновление пула). Повторите позже.';
+    return detail.slice(0, 180);
+  }
   const status = err?.status;
   if (status === 409) return 'Операция уже выполняется (обновление пула). Повторите позже.';
   if (status === 400) return 'Проверьте параметры подписки или формат ссылки.';
@@ -2241,8 +2253,12 @@ async function request(path, method = 'GET', payload = undefined) {
   }
   const response = await fetch('/'+path, init);
   if (!response.ok) {
+    let body = null;
+    try { body = await response.json(); } catch {}
     const err = new Error(String(response.status));
     err.status = response.status;
+    err.detail = typeof body?.error === 'string' ? body.error.trim()
+      : typeof body?.message === 'string' ? body.message.trim() : '';
     throw err;
   }
   return response.json();
@@ -2383,9 +2399,12 @@ async function submitSubscriptionAdd(mode) {
     urlEl.focus();
     return;
   }
-  const payload = { url: source };
-  const cleanName = nameEl.value.trim();
-  if (cleanName) payload.name = cleanName;
+  const payload = {
+    url: source.trim(),
+    name: nameEl.value.trim() || null,
+    max_latency_ms: null,
+    max_nodes: null
+  };
   if (latEl) {
     const parsedLat = parseOptionalInt(latEl.value, 1, 60000);
     if (!parsedLat.ok) {
@@ -2393,7 +2412,7 @@ async function submitSubscriptionAdd(mode) {
       latEl.focus();
       return;
     }
-    if (parsedLat.value !== null) payload.max_latency_ms = parsedLat.value;
+    payload.max_latency_ms = parsedLat.value;
   }
   if (maxNodesEl) {
     const parsedNodes = parseOptionalInt(maxNodesEl.value, 1, 65535);
@@ -2402,7 +2421,7 @@ async function submitSubscriptionAdd(mode) {
       maxNodesEl.focus();
       return;
     }
-    if (parsedNodes.value !== null) payload.max_nodes = parsedNodes.value;
+    payload.max_nodes = parsedNodes.value;
   }
 
   setFormMsg(msgEl, '');

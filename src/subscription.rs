@@ -558,7 +558,7 @@ fn parse_subscription_body(body: &str) -> Result<(String, Vec<Value>)> {
     }
 }
 
-fn sanitize_fetch_error(raw: &str) -> String {
+pub fn sanitize_fetch_error(raw: &str) -> String {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
     if lower.contains("happ://crypt") {

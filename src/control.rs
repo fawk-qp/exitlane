@@ -1,7 +1,8 @@
 use crate::config::{validate_pool_port_capacity, SubscriptionEntry};
 use crate::gui::UserEvent;
 use crate::subscription::{
-    default_subscription_name, mask_subscription_url, validate_subscription_source,
+    default_subscription_name, mask_subscription_url, sanitize_fetch_error,
+    validate_subscription_source,
 };
 use crate::{AppRuntime, ReprobeError};
 use anyhow::{Context, Result};
@@ -519,14 +520,9 @@ async fn handle_control(
             .await
             {
                 Ok(v) => v,
-                Err(_) => {
-                    write_json_error(
-                        &mut stream,
-                        "400 Bad Request",
-                        None,
-                        "Could not fetch or parse usable proxy nodes from the provided subscription",
-                    )
-                    .await?;
+                Err(err) => {
+                    let msg = sanitize_fetch_error(&err.to_string());
+                    write_json_error(&mut stream, "400 Bad Request", None, &msg).await?;
                     return Ok(());
                 }
             };
@@ -674,21 +670,15 @@ async fn handle_control(
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
             if let Some(ref candidate_url) = next_url {
-                if validate_subscription_source(
+                if let Err(err) = validate_subscription_source(
                     &cfg_snapshot,
                     candidate_url,
                     effective_ua_for_validate,
                 )
                 .await
-                .is_err()
                 {
-                    write_json_error(
-                        &mut stream,
-                        "400 Bad Request",
-                        None,
-                        "Could not fetch or parse usable proxy nodes from the provided subscription",
-                    )
-                    .await?;
+                    let msg = sanitize_fetch_error(&err.to_string());
+                    write_json_error(&mut stream, "400 Bad Request", None, &msg).await?;
                     return Ok(());
                 }
             }
@@ -1689,6 +1679,24 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = server.await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_subscription_payload_accepts_null_optional_fields_and_max_nodes() {
+        let raw_nulls = r#"{"url":"  https://example.com/s/AbC1-deF2-GhI3 \n","name":null,"max_latency_ms":null,"max_nodes":null}"#;
+        let parsed: AddSubscriptionPayload = serde_json::from_str(raw_nulls).unwrap();
+        assert_eq!(parsed.url.trim(), "https://example.com/s/AbC1-deF2-GhI3");
+        assert_eq!(parsed.name, None);
+        assert_eq!(parsed.max_latency_ms, None);
+        assert_eq!(parsed.max_nodes, None);
+        assert_eq!(parsed.user_agent, None);
+
+        let raw_with_cap = r#"{"url":"https://example.com/s/AbC1-deF2-GhI3","max_nodes":20,"user_agent":"Happ/4.8.17"}"#;
+        let capped: AddSubscriptionPayload = serde_json::from_str(raw_with_cap).unwrap();
+        assert_eq!(capped.max_nodes, Some(20));
+        assert_eq!(capped.user_agent.as_deref(), Some("Happ/4.8.17"));
+        assert!(validate_pool_port_capacity(42001, capped.max_nodes.unwrap()).is_ok());
+        assert!(validate_pool_port_capacity(42001, 0).is_err());
     }
 
     #[test]
