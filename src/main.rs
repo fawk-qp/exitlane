@@ -196,7 +196,8 @@ impl AppRuntime {
             Ok(r) => r,
             Err(err) => {
                 let detail = xray::sanitize_diagnostic_detail(&err.to_string());
-                self.mark_enabled_subscriptions_error(&enabled, detail.clone()).await;
+                self.mark_enabled_subscriptions_error(&enabled, detail.clone())
+                    .await;
                 self.rotator.set_last_error(Some(detail.clone())).await;
                 self.rotator
                     .set_setup_state(self.rotator.try_current().await.is_none(), xray_found);
@@ -256,10 +257,12 @@ impl AppRuntime {
                 let detail = xray::sanitize_diagnostic_detail(&err.to_string());
                 let summary_err = format!("Xray: {detail}");
                 self.slots.write().await.clear();
-                self.mark_enabled_subscriptions_error(&enabled, summary_err.clone()).await;
+                self.mark_enabled_subscriptions_error(&enabled, summary_err.clone())
+                    .await;
                 self.rotator.set_last_error(Some(summary_err.clone())).await;
                 self.rotator.enter_setup_mode(xray_found).await;
-                self.rotator.push_event(format!("XRAY Ошибка запуска: {detail}"));
+                self.rotator
+                    .push_event(format!("XRAY Ошибка запуска: {detail}"));
                 self.notify_status();
                 anyhow::bail!("{summary_err}");
             }
@@ -288,7 +291,8 @@ impl AppRuntime {
                 }
                 None => format!("Нет доступных узлов после проверки {total} слотов"),
             };
-            self.mark_enabled_subscriptions_error(&enabled, msg.clone()).await;
+            self.mark_enabled_subscriptions_error(&enabled, msg.clone())
+                .await;
             self.rotator.set_last_error(Some(msg.clone())).await;
             self.rotator.enter_setup_mode(xray_found).await;
             self.rotator.push_event(format!("ERROR: {msg}"));

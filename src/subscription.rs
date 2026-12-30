@@ -1384,7 +1384,10 @@ mod tests {
         assert!(flat["settings"].get("vnext").is_none());
         assert_eq!(flat["settings"]["address"], "203.0.113.10");
         assert_eq!(flat["settings"]["port"], 443);
-        assert_eq!(flat["settings"]["id"], "11111111-1111-1111-1111-111111111111");
+        assert_eq!(
+            flat["settings"]["id"],
+            "11111111-1111-1111-1111-111111111111"
+        );
         assert_eq!(flat["settings"]["encryption"], "none");
         assert_eq!(flat["settings"]["flow"], "xtls-rprx-vision");
         assert_eq!(flat["settings"]["level"], 0);
@@ -1399,8 +1402,14 @@ mod tests {
         let mut back_to_legacy = flat.clone();
         normalize_outbound_for_xray(&mut back_to_legacy, false);
         assert!(back_to_legacy["settings"].get("address").is_none());
-        assert_eq!(back_to_legacy["settings"]["vnext"][0]["address"], "203.0.113.10");
-        assert_eq!(back_to_legacy["settings"]["vnext"][0]["users"][0]["encryption"], "none");
+        assert_eq!(
+            back_to_legacy["settings"]["vnext"][0]["address"],
+            "203.0.113.10"
+        );
+        assert_eq!(
+            back_to_legacy["settings"]["vnext"][0]["users"][0]["encryption"],
+            "none"
+        );
         assert_eq!(back_to_legacy["settings"]["reverse"]["tag"], "rev");
 
         // URI-parsed VLESS normalizes to flat as well.
@@ -1429,7 +1438,10 @@ mod tests {
         assert!(vmess_flat["settings"].get("vnext").is_none());
         assert_eq!(vmess_flat["settings"]["address"], "203.0.113.20");
         assert_eq!(vmess_flat["settings"]["port"], 443);
-        assert_eq!(vmess_flat["settings"]["id"], "33333333-3333-3333-3333-333333333333");
+        assert_eq!(
+            vmess_flat["settings"]["id"],
+            "33333333-3333-3333-3333-333333333333"
+        );
         assert_eq!(vmess_flat["settings"]["security"], "aes-128-gcm");
         normalize_outbound_for_xray(&mut vmess_legacy, false);
         assert!(vmess_legacy["settings"]["vnext"].is_array());
