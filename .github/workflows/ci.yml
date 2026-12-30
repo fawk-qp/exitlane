@@ -1,0 +1,86 @@
+name: Windows CI
+
+on:
+  push:
+    branches: ['fix/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  XRAY_VERSION: v26.12.22
+  XRAY_SHA256: 911102b2e68f91e38c44a54081657c25c586a1f4119a809b68e24c2e382a369d
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build ExitLane
+        run: cargo build --release --locked
+
+      - name: Download and verify official Xray-core
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $xrayZip = Join-Path $env:RUNNER_TEMP 'Xray-windows-64.zip'
+          $xrayDir = Join-Path $env:RUNNER_TEMP 'xray-extract'
+          $url = "https://github.com/XTLS/Xray-core/releases/download/$($env:XRAY_VERSION)/Xray-windows-64.zip"
+          Write-Host "Downloading $url"
+          Invoke-WebRequest -Uri $url -OutFile $xrayZip
+          $actualHash = (Get-FileHash -Path $xrayZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expectedHash = $env:XRAY_SHA256.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "Xray-windows-64.zip SHA-256 mismatch! Expected: $expectedHash, Actual: $actualHash"
+          }
+          Write-Host "Verified Xray-windows-64.zip ($($env:XRAY_VERSION)) SHA-256: $actualHash"
+          if (Test-Path $xrayDir) { Remove-Item -Recurse -Force $xrayDir }
+          Expand-Archive -Path $xrayZip -DestinationPath $xrayDir -Force
+          $xrayExe = Join-Path $xrayDir 'xray.exe'
+          if (-not (Test-Path -LiteralPath $xrayExe -PathType Leaf)) {
+            throw "xray.exe was not found inside Xray-windows-64.zip"
+          }
+          & $xrayExe version
+
+      - name: Package Windows test archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'exitlane-stage'
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Path (Join-Path $stage 'docs') | Out-Null
+
+          Copy-Item -LiteralPath 'target/release/exitlane.exe' -Destination $stage
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'xray-extract/xray.exe') -Destination $stage
+          Copy-Item -LiteralPath 'config.example.toml' -Destination $stage
+          Copy-Item -LiteralPath 'create-shortcut.bat' -Destination $stage
+          Copy-Item -LiteralPath 'unhook.bat' -Destination $stage
+          Copy-Item -LiteralPath 'hop.bat' -Destination $stage
+          Copy-Item -LiteralPath 'README.md' -Destination $stage
+          Copy-Item -LiteralPath 'CHANGELOG.md' -Destination $stage
+          Copy-Item -LiteralPath 'LICENSE' -Destination $stage
+          Copy-Item -LiteralPath 'docs/screenshot.png' -Destination (Join-Path $stage 'docs/screenshot.png')
+
+          if (Test-Path 'exitlane-win64.zip') { Remove-Item -Force 'exitlane-win64.zip' }
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath 'exitlane-win64.zip'
+
+      - name: Upload test archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: exitlane-win64
+          path: exitlane-win64.zip
+          if-no-files-found: error

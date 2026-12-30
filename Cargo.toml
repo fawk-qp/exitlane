@@ -2,7 +2,7 @@
 name = "exitlane"
 description = "Local Xray proxy and route switcher for OpenCode Desktop on Windows"
 repository = "https://github.com/fawk-qp/exitlane"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 license = "MIT"
 

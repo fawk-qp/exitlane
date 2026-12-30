@@ -2,6 +2,13 @@
 
 All notable changes to ExitLane are documented in this file.
 
+## 0.4.1
+
+### Fixed
+- Automatically detect `xray.exe` version (`xray.exe version`) and normalize `vless`, `vmess`, `trojan`, and `shadowsocks` outbounds (from both URI parsers and `json-xray` subscriptions) to flat `settings` for `Xray-core >= 26.12.22`, while preserving legacy `vnext`/`servers` format for older Xray binaries (`< 26.12.22`, such as Happ).
+- Prevent both onboarding cards («Ядро xray.exe не найдено» and «Быстрый старт») from appearing simultaneously in setup mode by enforcing `[hidden], .hidden { display: none !important }`, strict state toggling, and a single centered 560px setup column with aligned event journal.
+- Capture both `stdout` and `stderr` from child `xray.exe`, log sanitized startup/reload errors into the EventLog (`XRAY`/`ERROR`), and surface concise sanitized failure reasons in `POST /subscriptions/add`, `GET /status` (`last_error`), and subscription status without leaking raw URLs, UUIDs, or full IPs.
+
 ## 0.4.0
 
 ### Added

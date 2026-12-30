@@ -18,6 +18,7 @@
   font:13px/1.4 "Segoe UI Variable","Segoe UI",system-ui,-apple-system,sans-serif;
 }
 * { box-sizing:border-box; scrollbar-width:thin; scrollbar-color:rgba(255,255,255,0.10) transparent }
+[hidden], .hidden { display:none !important }
 ::-webkit-scrollbar { width:6px; height:6px }
 ::-webkit-scrollbar-track { background:transparent }
 ::-webkit-scrollbar-thumb { background:rgba(255,255,255,0.10); border-radius:999px }
@@ -64,7 +65,7 @@ body.entering .panel:not(#setup-view),body.entering nav { animation:fadeIn .18s 
 /* Setup / onboarding mode */
 #setup-view { display:none; grid-column:1/-1; min-height:0; overflow:auto; padding:8px 0 }
 body[data-mode=setup] {
-  max-width:1200px;
+  width:100%; max-width:560px; margin:0 auto;
   grid-template-columns:minmax(0,1fr);
   grid-template-rows:auto minmax(0,1fr) auto;
 }
@@ -75,9 +76,13 @@ body[data-mode=setup] #subs-card,
 body[data-mode=setup] #quota-card,
 body[data-mode=setup] #conn-card { display:none }
 body[data-mode=setup] #setup-view {
-  display:flex; align-items:center; justify-content:center;
+  display:flex; flex-direction:column; align-items:center;
+  width:100%; max-width:560px; margin:0 auto;
 }
-.setup-card { width:min(520px,100%); padding:24px; display:flex; flex-direction:column; gap:16px }
+body[data-mode=setup] .journal {
+  width:100%; max-width:560px; margin:0 auto;
+}
+.setup-card { width:100%; max-width:560px; margin:auto; padding:24px; display:flex; flex-direction:column; gap:16px }
 .setup-head { display:flex; align-items:flex-start; gap:12px }
 .setup-icon { width:36px; height:36px; border-radius:8px; background:var(--control);
   border:1px solid var(--edge); display:grid; place-items:center; flex:none; color:var(--text) }
@@ -545,7 +550,7 @@ button[aria-busy=true]::before { content:""; width:12px; height:12px; border:2px
   body:not([data-mode=setup]) #events {
     height:auto;
   }
-  body[data-mode=setup] { gap:16px; padding:24px }
+  body[data-mode=setup] { gap:16px; padding:24px 16px }
 }
 
 @media(max-width:540px) {
@@ -596,7 +601,7 @@ button[aria-busy=true]::before { content:""; width:12px; height:12px; border:2px
 </header>
 
 <section id="setup-view" aria-label="Первичная настройка">
-  <div id="setup-no-xray" class="panel setup-card" hidden>
+  <div id="setup-no-xray" class="panel setup-card hidden" hidden>
     <div class="setup-head">
       <div class="setup-icon warn" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 8v5m0 3h.01M10.3 3.9 2.4 17.5A1.8 1.8 0 0 0 4 20h16a1.8 1.8 0 0 0 1.6-2.5L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg></div>
       <div>
@@ -612,7 +617,7 @@ button[aria-busy=true]::before { content:""; width:12px; height:12px; border:2px
     <p class="setup-note">Положите <code>xray.exe</code> рядом с <code>exitlane.exe</code> или в папку <code>runtime\xray.exe</code> и перезапустите приложение.</p>
   </div>
 
-  <form id="setup-form" class="panel setup-card" hidden novalidate>
+  <form id="setup-form" class="panel setup-card hidden" hidden novalidate>
     <div class="setup-head">
       <div class="setup-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></div>
       <div>
@@ -1381,10 +1386,20 @@ function updateSetupView(st) {
       setTimeout(() => document.body.classList.remove('entering'), 240);
     }
   }
-  if (nextMode !== 'setup') return;
-  const xrayOk = st.xray_found !== false;
-  $('setup-no-xray').hidden = xrayOk;
-  $('setup-form').hidden = !xrayOk;
+  const noXrayEl = $('setup-no-xray');
+  const formEl = $('setup-form');
+  if (nextMode !== 'setup') {
+    noXrayEl.hidden = true;
+    noXrayEl.classList.add('hidden');
+    formEl.hidden = true;
+    formEl.classList.add('hidden');
+    return;
+  }
+  const xrayFound = st.xray_found === true;
+  noXrayEl.hidden = xrayFound;
+  noXrayEl.classList.toggle('hidden', xrayFound);
+  formEl.hidden = !xrayFound;
+  formEl.classList.toggle('hidden', !xrayFound);
   const hasExisting = subsData.length > 0;
   $('setup-manage').hidden = !hasExisting;
   if (hasExisting) text($('setup-manage'), `Подписки (${subsData.length})`);
@@ -2076,12 +2091,18 @@ function eventRow(raw) {
     const err = raw.match(/\bERR\s+((?:\d{1,3}\.\*\.\*\.\d{1,3})|(?:[0-9a-fA-F]+:\*:[0-9a-fA-F]+)|(?:\*\*\*)):(\d{1,5})\s+—\s+(connection refused|timed out|connection reset|connection aborted|broken pipe|unexpected eof|unreachable|socks5 error|connect failed)\s*$/);
     if (err) detail = `${err[1]}:${err[2]} — ${err[3]}`;
   } else if (tag === 'XRAY') {
-    const stoppedMatch = raw.match(/\bXRAY\s+Остановился\s*\(код\s+([0-9A-Za-z_-]{1,16})\)(?::\s*(port in use|config error|startup failed))?\s*$/);
+    const launchMatch = raw.match(/\bXRAY\s+Ошибка запуска:\s*(.+)$/);
+    const stoppedMatch = raw.match(/\bXRAY\s+Остановился\s*\(код\s+([0-9A-Za-z_-]{1,16})\)(?::\s*(.+))?\s*$/);
     const retryMatch = raw.match(/\bXRAY\s+Ошибка перезапуска\s*\(попытка\s+(\d+\/\d+)\)\s*$/);
-    if (stoppedMatch) {
+    if (launchMatch) {
       badge.classList.add('bad');
       isBadXray = true;
-      detail = `Остановился (код ${stoppedMatch[1]})${stoppedMatch[2] ? ': ' + stoppedMatch[2] : ''}`;
+      detail = `Ошибка запуска: ${launchMatch[1].trim().slice(0, 140)}`;
+    } else if (stoppedMatch) {
+      badge.classList.add('bad');
+      isBadXray = true;
+      const extra = stoppedMatch[2] ? `: ${stoppedMatch[2].trim().slice(0, 120)}` : '';
+      detail = `Остановился (код ${stoppedMatch[1]})${extra}`;
     } else if (/\bXRAY\s+Перезапущен\s*$/.test(raw)) {
       badge.classList.add('ok');
       detail = 'Перезапущен';
@@ -2117,9 +2138,12 @@ function eventRow(raw) {
   } else if (tag === 'HOOK') {
     detail = /\bfailed\b/i.test(raw) ? 'Ошибка подключения' : /unhook/i.test(raw) ? 'Отключён' : 'Активен';
   } else if (tag === 'ERROR') {
+    const errBody = raw.match(/\bERROR:\s*(.+)$/)?.[1]?.trim();
     if (/\bHOOK\b/i.test(raw)) detail = 'Ошибка подключения хука';
     else if (/\bREPROBE\b/i.test(raw)) detail = 'Ошибка проверки пула';
-    else if (/загрузить пул подписок/i.test(raw)) detail = 'Не удалось загрузить пул подписок';
+    else if (errBody && /^(?:Не удалось|Нет доступных узлов|Xray:|Порт прокси)/i.test(errBody)) {
+      detail = errBody.slice(0, 140);
+    } else if (/загрузить пул подписок/i.test(raw)) detail = 'Не удалось загрузить пул подписок';
   } else if (tag === 'REPROBE' && /done/i.test(raw)) detail = 'Пул обновлён';
   else if (tag === 'INFO') {
     const restored = raw.match(/Восстановлено лимитов:\s*\d+(?:\s*—[^\n]*)?/);
@@ -2393,7 +2417,17 @@ async function submitSubscriptionAdd(mode) {
     if (latEl) latEl.value = '';
     if (maxNodesEl) maxNodesEl.value = '';
     if (st && st.setup_required) {
-      setFormMsg(msgEl, 'Подписка сохранена, но доступных узлов не найдено. Проверьте ссылку или добавьте другую.');
+      const detail = typeof res?.reload_error === 'string' && res.reload_error.trim()
+        ? res.reload_error.trim()
+        : typeof st?.last_error === 'string' && st.last_error.trim()
+          ? st.last_error.trim()
+          : '';
+      setFormMsg(
+        msgEl,
+        detail
+          ? `Подписка сохранена, но запустить пул не удалось: ${detail}`
+          : 'Подписка сохранена, но доступных узлов не найдено. Проверьте ссылку или добавьте другую.'
+      );
     } else {
       const alive = number(st?.alive_nodes);
       toast(`Подписка добавлена · узлов: ${alive}`);

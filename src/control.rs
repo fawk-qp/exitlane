@@ -568,9 +568,13 @@ async fn handle_control(
                 entry
             };
 
-            if let Err(err) = runtime.reload_pool_locked(&shutdown_rx).await {
-                warn!(error = %err, "Pool reload after subscription add failed");
-            }
+            let reload_error = match runtime.reload_pool_locked(&shutdown_rx).await {
+                Ok(()) => None,
+                Err(err) => {
+                    warn!(error = %err, "Pool reload after subscription add failed");
+                    Some(crate::xray::sanitize_diagnostic_detail(&err.to_string()))
+                }
+            };
             let views = build_subscription_views(&runtime).await;
             let added = views.into_iter().find(|v| v.id == entry.id);
             let st = rotator.status().await;
@@ -580,6 +584,7 @@ async fn handle_control(
                 &json!({
                     "subscription": added,
                     "parsed_nodes": validated.total_nodes,
+                    "reload_error": reload_error,
                     "status": st
                 }),
             )
@@ -763,11 +768,17 @@ async fn handle_control(
             {
                 rotator.set_scope(None).await;
             }
-            if needs_reload {
-                if let Err(err) = runtime.reload_pool_locked(&shutdown_rx).await {
-                    warn!(error = %err, "Pool reload after subscription update failed");
+            let reload_error = if needs_reload {
+                match runtime.reload_pool_locked(&shutdown_rx).await {
+                    Ok(()) => None,
+                    Err(err) => {
+                        warn!(error = %err, "Pool reload after subscription update failed");
+                        Some(crate::xray::sanitize_diagnostic_detail(&err.to_string()))
+                    }
                 }
-            }
+            } else {
+                None
+            };
 
             let views = build_subscription_views(&runtime).await;
             let updated = views.into_iter().find(|v| v.id == target_id);
@@ -777,6 +788,7 @@ async fn handle_control(
                 "200 OK",
                 &json!({
                     "subscription": updated,
+                    "reload_error": reload_error,
                     "status": st
                 }),
             )
@@ -1689,5 +1701,6 @@ mod tests {
         assert!(!html.contains("href=\"http"));
         assert!(html.contains("setup-view"));
         assert!(html.contains("subs-modal"));
+        assert!(html.contains("[hidden], .hidden { display:none !important }"));
     }
 }

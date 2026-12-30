@@ -10,6 +10,8 @@ use tracing::warn;
 use url::Url;
 
 const MAX_PROFILE_TITLE_CHARS: usize = 64;
+const VNEXT_USER_KEYS: &str = "id encryption flow level security alterId email experiments";
+const SERVER_KEYS: &str = "address port password method level uot email ota ivCheck flow";
 
 #[derive(Clone, Debug)]
 pub struct PoolSlot {
@@ -289,6 +291,8 @@ pub async fn fetch_and_build_pool(cfg: &Config) -> Result<FetchReport> {
         anyhow::bail!("No usable proxy outbounds found across enabled subscriptions");
     }
 
+    let use_flat_settings = crate::xray::should_use_flat_outbound_settings(&cfg.xray_exe).await;
+
     tokio::fs::create_dir_all(&cfg.runtime_dir)
         .await
         .context("Failed to create runtime_dir")?;
@@ -308,7 +312,7 @@ pub async fn fetch_and_build_pool(cfg: &Config) -> Result<FetchReport> {
         let inbound_tag = format!("in-{i}");
         let outbound_tag = format!("out-{i}");
 
-        sanitize_outbound(&mut ob, &outbound_tag);
+        sanitize_outbound(&mut ob, &outbound_tag, use_flat_settings);
 
         inbounds.push(json!({
             "tag": inbound_tag,
@@ -1068,7 +1072,117 @@ fn split_host_port(authority: &str) -> Result<(String, u16)> {
     Ok((host.to_string(), port.parse::<u16>()?))
 }
 
-fn sanitize_outbound(ob: &mut Value, new_tag: &str) {
+pub fn normalize_outbound_for_xray(ob: &mut Value, use_flat_settings: bool) {
+    let Some(proto) = ob
+        .get("protocol")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+    else {
+        return;
+    };
+    let Some(settings) = ob.get_mut("settings").and_then(Value::as_object_mut) else {
+        return;
+    };
+
+    if use_flat_settings {
+        match proto.as_str() {
+            "vless" | "vmess" => {
+                if let Some(Value::Array(mut vnext)) = settings.remove("vnext") {
+                    if let Some(Value::Object(mut server)) = vnext.drain(..).next() {
+                        let first_user = server.remove("users").and_then(|v| match v {
+                            Value::Array(mut arr) => match arr.drain(..).next() {
+                                Some(Value::Object(user)) => Some(user),
+                                _ => None,
+                            },
+                            _ => None,
+                        });
+                        for (k, v) in server {
+                            settings.entry(k).or_insert(v);
+                        }
+                        if let Some(user) = first_user {
+                            for (k, v) in user {
+                                settings.entry(k).or_insert(v);
+                            }
+                        }
+                    }
+                }
+                if proto == "vless" {
+                    let has_enc = settings
+                        .get("encryption")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if !has_enc {
+                        settings.insert("encryption".to_string(), Value::from("none"));
+                    }
+                }
+            }
+            "trojan" | "shadowsocks" => {
+                if let Some(Value::Array(mut servers)) = settings.remove("servers") {
+                    if let Some(Value::Object(server)) = servers.drain(..).next() {
+                        for (k, v) in server {
+                            settings.entry(k).or_insert(v);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    } else {
+        match proto.as_str() {
+            "vless" | "vmess" => {
+                if !settings.contains_key("vnext")
+                    && settings.contains_key("address")
+                    && settings.contains_key("port")
+                {
+                    let mut server = Map::new();
+                    if let Some(addr) = settings.remove("address") {
+                        server.insert("address".to_string(), addr);
+                    }
+                    if let Some(port) = settings.remove("port") {
+                        server.insert("port".to_string(), port);
+                    }
+                    let mut user = Map::new();
+                    for key in VNEXT_USER_KEYS.split_whitespace() {
+                        if let Some(val) = settings.remove(key) {
+                            user.insert(key.to_string(), val);
+                        }
+                    }
+                    if proto == "vless" {
+                        let has_enc = user
+                            .get("encryption")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if !has_enc {
+                            user.insert("encryption".to_string(), Value::from("none"));
+                        }
+                    }
+                    let users = Value::Array(vec![Value::Object(user)]);
+                    server.insert("users".to_string(), users);
+                    let vnext = Value::Array(vec![Value::Object(server)]);
+                    settings.insert("vnext".to_string(), vnext);
+                }
+            }
+            "trojan" | "shadowsocks" => {
+                if !settings.contains_key("servers")
+                    && settings.contains_key("address")
+                    && settings.contains_key("port")
+                {
+                    let mut server = Map::new();
+                    for key in SERVER_KEYS.split_whitespace() {
+                        if let Some(val) = settings.remove(key) {
+                            server.insert(key.to_string(), val);
+                        }
+                    }
+                    let servers = Value::Array(vec![Value::Object(server)]);
+                    settings.insert("servers".to_string(), servers);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn sanitize_outbound(ob: &mut Value, new_tag: &str, use_flat_settings: bool) {
     if let Some(map) = ob.as_object_mut() {
         map.insert("tag".to_string(), Value::String(new_tag.to_string()));
         if let Some(sockopt) = map
@@ -1080,9 +1194,13 @@ fn sanitize_outbound(ob: &mut Value, new_tag: &str) {
             sockopt.remove("dialerProxy");
         }
     }
+    normalize_outbound_for_xray(ob, use_flat_settings);
 }
 
 fn extract_outbound_address(ob: &Value) -> Option<String> {
+    if let Some(addr) = ob.pointer("/settings/address").and_then(|v| v.as_str()) {
+        return Some(addr.to_string());
+    }
     if let Some(addr) = ob
         .pointer("/settings/vnext/0/address")
         .and_then(|v| v.as_str())
@@ -1102,8 +1220,12 @@ fn outbound_fingerprint(ob: &Value) -> u64 {
     let mut h = DefaultHasher::new();
     ob.get("protocol").and_then(|v| v.as_str()).hash(&mut h);
     extract_outbound_address(ob).hash(&mut h);
-    ob.pointer("/settings/vnext/0/port")
+    ob.pointer("/settings/port")
         .and_then(|v| v.as_u64())
+        .or_else(|| {
+            ob.pointer("/settings/vnext/0/port")
+                .and_then(|v| v.as_u64())
+        })
         .or_else(|| {
             ob.pointer("/settings/servers/0/port")
                 .and_then(|v| v.as_u64())
@@ -1119,7 +1241,8 @@ fn outbound_fingerprint(ob: &Value) -> u64 {
         .or_else(|| ob.pointer("/streamSettings/realitySettings/serverName"))
         .and_then(|v| v.as_str())
         .hash(&mut h);
-    ob.pointer("/settings/vnext/0/users/0/flow")
+    ob.pointer("/settings/flow")
+        .or_else(|| ob.pointer("/settings/vnext/0/users/0/flow"))
         .and_then(|v| v.as_str())
         .hash(&mut h);
     h.finish()
@@ -1230,5 +1353,108 @@ mod tests {
         assert_eq!(obs[1]["protocol"], "trojan");
         assert_eq!(obs[2]["protocol"], "shadowsocks");
         assert_eq!(obs[3]["protocol"], "vmess");
+    }
+
+    #[test]
+    fn normalizes_vless_from_json_xray_and_uri_for_flat_and_legacy_xray() {
+        let json_sub = r#"[{
+            "outbounds": [{
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": {
+                    "reverse": { "tag": "rev" },
+                    "vnext": [{
+                        "address": "203.0.113.10",
+                        "port": 443,
+                        "users": [{
+                            "id": "11111111-1111-1111-1111-111111111111",
+                            "flow": "xtls-rprx-vision",
+                            "level": 0
+                        }]
+                    }]
+                }
+            }]
+        }]"#;
+        let (fmt, mut parsed) = parse_subscription_body(json_sub).unwrap();
+        assert_eq!(fmt, "json-xray");
+        assert_eq!(parsed.len(), 1);
+
+        let mut flat = parsed[0].clone();
+        normalize_outbound_for_xray(&mut flat, true);
+        assert!(flat["settings"].get("vnext").is_none());
+        assert_eq!(flat["settings"]["address"], "203.0.113.10");
+        assert_eq!(flat["settings"]["port"], 443);
+        assert_eq!(flat["settings"]["id"], "11111111-1111-1111-1111-111111111111");
+        assert_eq!(flat["settings"]["encryption"], "none");
+        assert_eq!(flat["settings"]["flow"], "xtls-rprx-vision");
+        assert_eq!(flat["settings"]["level"], 0);
+        assert_eq!(flat["settings"]["reverse"]["tag"], "rev");
+
+        // Legacy mode preserves vnext intact.
+        normalize_outbound_for_xray(&mut parsed[0], false);
+        assert!(parsed[0]["settings"]["vnext"].is_array());
+        assert_eq!(parsed[0]["settings"]["vnext"][0]["address"], "203.0.113.10");
+
+        // Legacy mode converts flat input back into vnext.
+        let mut back_to_legacy = flat.clone();
+        normalize_outbound_for_xray(&mut back_to_legacy, false);
+        assert!(back_to_legacy["settings"].get("address").is_none());
+        assert_eq!(back_to_legacy["settings"]["vnext"][0]["address"], "203.0.113.10");
+        assert_eq!(back_to_legacy["settings"]["vnext"][0]["users"][0]["encryption"], "none");
+        assert_eq!(back_to_legacy["settings"]["reverse"]["tag"], "rev");
+
+        // URI-parsed VLESS normalizes to flat as well.
+        let mut uri_ob = parse_vless_uri(
+            "vless://22222222-2222-2222-2222-222222222222@203.0.113.11:8443?security=tls&flow=xtls-rprx-vision",
+        )
+        .unwrap();
+        normalize_outbound_for_xray(&mut uri_ob, true);
+        assert!(uri_ob["settings"].get("vnext").is_none());
+        assert_eq!(uri_ob["settings"]["address"], "203.0.113.11");
+        assert_eq!(uri_ob["settings"]["port"], 8443);
+        assert_eq!(uri_ob["settings"]["encryption"], "none");
+        assert_eq!(uri_ob["settings"]["flow"], "xtls-rprx-vision");
+    }
+
+    #[test]
+    fn normalizes_vmess_trojan_and_shadowsocks_for_flat_and_legacy_xray() {
+        let vmess_payload = base64::engine::general_purpose::STANDARD.encode(
+            r#"{"add":"203.0.113.20","port":443,"id":"33333333-3333-3333-3333-333333333333","scy":"aes-128-gcm","net":"ws","tls":"tls"}"#,
+        );
+        let ss_creds = base64::engine::general_purpose::STANDARD.encode("aes-256-gcm:secretpass");
+
+        let mut vmess_flat = parse_vmess_uri(&format!("vmess://{vmess_payload}")).unwrap();
+        let mut vmess_legacy = vmess_flat.clone();
+        normalize_outbound_for_xray(&mut vmess_flat, true);
+        assert!(vmess_flat["settings"].get("vnext").is_none());
+        assert_eq!(vmess_flat["settings"]["address"], "203.0.113.20");
+        assert_eq!(vmess_flat["settings"]["port"], 443);
+        assert_eq!(vmess_flat["settings"]["id"], "33333333-3333-3333-3333-333333333333");
+        assert_eq!(vmess_flat["settings"]["security"], "aes-128-gcm");
+        normalize_outbound_for_xray(&mut vmess_legacy, false);
+        assert!(vmess_legacy["settings"]["vnext"].is_array());
+
+        let mut trojan_flat =
+            parse_trojan_uri("trojan://mypass@203.0.113.21:443?sni=trojan.example").unwrap();
+        let mut trojan_legacy = trojan_flat.clone();
+        normalize_outbound_for_xray(&mut trojan_flat, true);
+        assert!(trojan_flat["settings"].get("servers").is_none());
+        assert_eq!(trojan_flat["settings"]["address"], "203.0.113.21");
+        assert_eq!(trojan_flat["settings"]["port"], 443);
+        assert_eq!(trojan_flat["settings"]["password"], "mypass");
+        normalize_outbound_for_xray(&mut trojan_legacy, false);
+        assert!(trojan_legacy["settings"]["servers"].is_array());
+
+        let mut ss_flat =
+            parse_shadowsocks_uri(&format!("ss://{ss_creds}@203.0.113.22:8388")).unwrap();
+        let mut ss_legacy = ss_flat.clone();
+        normalize_outbound_for_xray(&mut ss_flat, true);
+        assert!(ss_flat["settings"].get("servers").is_none());
+        assert_eq!(ss_flat["settings"]["address"], "203.0.113.22");
+        assert_eq!(ss_flat["settings"]["port"], 8388);
+        assert_eq!(ss_flat["settings"]["method"], "aes-256-gcm");
+        assert_eq!(ss_flat["settings"]["password"], "secretpass");
+        normalize_outbound_for_xray(&mut ss_legacy, false);
+        assert!(ss_legacy["settings"]["servers"].is_array());
     }
 }

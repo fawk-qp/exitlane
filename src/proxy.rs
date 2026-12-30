@@ -42,6 +42,7 @@ pub struct StatusSnapshot {
     pub active_scope: Option<String>,
     pub active_subscription_id: Option<String>,
     pub active_subscription_name: Option<String>,
+    pub last_error: Option<String>,
     /// Total active saved limits, including IPs that are not in the current probe pool.
     pub cooldown_nodes: usize,
     pub active_cooldown_remaining_secs: u64,
@@ -161,6 +162,7 @@ pub struct NodeRotator {
     proxy_port: AtomicU16,
     active_scope: RwLock<Option<String>>,
     subscription_stats: RwLock<HashMap<String, SubscriptionRuntimeStats>>,
+    last_error: RwLock<Option<String>>,
     last_host: RwLock<Option<String>>,
     events: StdMutex<VecDeque<String>>,
     cooldowns: Arc<CooldownBook>,
@@ -291,6 +293,7 @@ impl NodeRotator {
             proxy_port: AtomicU16::new(41987),
             active_scope: RwLock::new(None),
             subscription_stats: RwLock::new(HashMap::new()),
+            last_error: RwLock::new(None),
             last_host: RwLock::new(None),
             events: StdMutex::new(VecDeque::with_capacity(MAX_EVENTS)),
             cooldowns,
@@ -368,6 +371,10 @@ impl NodeRotator {
 
     pub async fn subscription_stats_snapshot(&self) -> HashMap<String, SubscriptionRuntimeStats> {
         self.subscription_stats.read().await.clone()
+    }
+
+    pub async fn set_last_error(&self, error: Option<String>) {
+        *self.last_error.write().await = error;
     }
 
     pub async fn rename_subscription(&self, id: &str, new_name: &str) {
@@ -581,6 +588,7 @@ impl NodeRotator {
         });
         let cur = self.active.read().await.clone();
         let last_host = self.last_host.read().await.clone();
+        let last_error = self.last_error.read().await.clone();
         let active_scope = self.active_scope.read().await.clone();
         let active_entry = cur
             .as_ref()
@@ -620,6 +628,7 @@ impl NodeRotator {
             active_scope,
             active_subscription_id: active_sub_id,
             active_subscription_name: active_sub_name,
+            last_error,
             cooldown_nodes: active_cd.len(),
             active_cooldown_remaining_secs,
             cooldown_triggered_at: active_entry

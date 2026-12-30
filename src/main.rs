@@ -165,6 +165,13 @@ impl AppRuntime {
                 );
             }
             self.rotator.set_subscription_stats(stats).await;
+            self.rotator
+                .set_last_error(if !xray_found && !enabled.is_empty() {
+                    Some("Ядро xray.exe не найдено".to_string())
+                } else {
+                    None
+                })
+                .await;
             self.rotator.enter_setup_mode(xray_found).await;
             if enabled.is_empty() {
                 info!("Running in setup mode (no enabled subscriptions)");
@@ -188,17 +195,14 @@ impl AppRuntime {
         let report = match report {
             Ok(r) => r,
             Err(err) => {
-                let mut stats = self.rotator.subscription_stats_snapshot().await;
-                for sub in &enabled {
-                    stats
-                        .entry(sub.id.clone())
-                        .or_default()
-                        .last_error
-                        .get_or_insert_with(|| "Failed to load subscription".to_string());
-                }
-                self.rotator.set_subscription_stats(stats).await;
+                let detail = xray::sanitize_diagnostic_detail(&err.to_string());
+                self.mark_enabled_subscriptions_error(&enabled, detail.clone()).await;
+                self.rotator.set_last_error(Some(detail.clone())).await;
                 self.rotator
                     .set_setup_state(self.rotator.try_current().await.is_none(), xray_found);
+                let event = format!("ERROR: Не удалось загрузить подписку: {detail}");
+                self.rotator.push_event(event);
+                self.notify_status();
                 return Err(err);
             }
         };
@@ -233,10 +237,33 @@ impl AppRuntime {
             old_plane.stop().await;
         }
 
-        let proxy_listener = proxy::bind_proxy(cfg.proxy_port).await?;
+        let proxy_listener = match proxy::bind_proxy(cfg.proxy_port).await {
+            Ok(listener) => listener,
+            Err(err) => {
+                let msg = format!("Не удалось занять локальный порт прокси {}", cfg.proxy_port);
+                self.rotator.set_last_error(Some(msg.clone())).await;
+                self.rotator.push_event(format!("ERROR: {msg}"));
+                self.notify_status();
+                return Err(err);
+            }
+        };
 
-        let mut xray_proc =
-            xray::XrayProcess::spawn(&cfg.xray_exe, &report.pool_config_path, first_port).await?;
+        let spawn_res =
+            xray::XrayProcess::spawn(&cfg.xray_exe, &report.pool_config_path, first_port).await;
+        let mut xray_proc = match spawn_res {
+            Ok(proc) => proc,
+            Err(err) => {
+                let detail = xray::sanitize_diagnostic_detail(&err.to_string());
+                let summary_err = format!("Xray: {detail}");
+                self.slots.write().await.clear();
+                self.mark_enabled_subscriptions_error(&enabled, summary_err.clone()).await;
+                self.rotator.set_last_error(Some(summary_err.clone())).await;
+                self.rotator.enter_setup_mode(xray_found).await;
+                self.rotator.push_event(format!("XRAY Ошибка запуска: {detail}"));
+                self.notify_status();
+                anyhow::bail!("{summary_err}");
+            }
+        };
 
         let limited_ips = self.rotator.active_limited_ips().await;
         let summary = {
@@ -251,19 +278,28 @@ impl AppRuntime {
         };
 
         if summary.unique_nodes.is_empty() {
+            let tail = xray_proc.stderr_tail();
             xray_proc.shutdown().await;
             self.slots.write().await.clear();
+            let total = summary.total_slots;
+            let msg = match xray::summarize_stderr_tail(&tail) {
+                Some(detail) => {
+                    format!("Нет доступных узлов после проверки {total} слотов (Xray: {detail})")
+                }
+                None => format!("Нет доступных узлов после проверки {total} слотов"),
+            };
+            self.mark_enabled_subscriptions_error(&enabled, msg.clone()).await;
+            self.rotator.set_last_error(Some(msg.clone())).await;
             self.rotator.enter_setup_mode(xray_found).await;
+            self.rotator.push_event(format!("ERROR: {msg}"));
             self.notify_status();
-            anyhow::bail!(
-                "No live nodes found after probing {} slots",
-                summary.total_slots
-            );
+            anyhow::bail!("{msg}");
         }
 
         let alive_total = summary.alive_total;
         let unique_count = summary.unique_nodes.len();
         let chosen = self.rotator.replace_nodes(summary.unique_nodes).await?;
+        self.rotator.set_last_error(None).await;
         self.rotator.set_setup_state(false, xray_found);
         self.rotator.set_xray_alive(true);
         *self.slots.write().await = report.slots;
@@ -382,6 +418,18 @@ impl AppRuntime {
                 Err(ReprobeError::Failed(err.to_string()))
             }
         }
+    }
+
+    async fn mark_enabled_subscriptions_error(
+        &self,
+        enabled: &[config::SubscriptionEntry],
+        message: String,
+    ) {
+        let mut stats = self.rotator.subscription_stats_snapshot().await;
+        for sub in enabled {
+            stats.entry(sub.id.clone()).or_default().last_error = Some(message.clone());
+        }
+        self.rotator.set_subscription_stats(stats).await;
     }
 
     async fn stop_plane_and_unhook(&self) {
@@ -588,7 +636,9 @@ pub(crate) async fn cmd_start(cfg: &Config, ui: Option<BackendUi>) -> Result<()>
             }
             warn!(error = %err, "Initial pool load failed; staying up in setup/control mode");
             rotator.set_setup_state(true, cfg.xray_found());
-            rotator.push_event("ERROR: Не удалось загрузить пул подписок");
+            if rotator.recent_events().is_empty() {
+                rotator.push_event("ERROR: Не удалось загрузить пул подписок");
+            }
         }
     }
 

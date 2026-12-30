@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
@@ -18,10 +18,139 @@ const MAX_STDERR_LINE_CHARS: usize = 160;
 const RESTART_BACKOFF_SECS: &[u64] = &[1, 2, 4, 8, 15, 30];
 const HEALTHY_UPTIME_RESET: Duration = Duration::from_secs(30);
 const MAX_CONSECUTIVE_RESTART_FAILURES: usize = 8;
+const XRAY_VERSION_TIMEOUT: Duration = Duration::from_secs(3);
+const FLAT_OUTBOUND_MIN_VERSION: (u32, u32, u32) = (26, 12, 22);
+
+pub fn parse_xray_version(output: &str) -> Option<(u32, u32, u32)> {
+    static RE_VER: OnceLock<Regex> = OnceLock::new();
+    let re = RE_VER.get_or_init(|| {
+        Regex::new(r"(?i)\bXray\s+v?(\d+)\.(\d+)\.(\d+)\b").expect("version regex compiles")
+    });
+    let caps = re.captures(output)?;
+    let major = caps.get(1)?.as_str().parse::<u32>().ok()?;
+    let minor = caps.get(2)?.as_str().parse::<u32>().ok()?;
+    let patch = caps.get(3)?.as_str().parse::<u32>().ok()?;
+    Some((major, minor, patch))
+}
+
+pub fn supports_flat_outbound_settings(version: (u32, u32, u32)) -> bool {
+    version >= FLAT_OUTBOUND_MIN_VERSION
+}
+
+pub async fn detect_xray_version(xray_exe: &Path) -> Option<(u32, u32, u32)> {
+    if !xray_exe.is_file() {
+        return None;
+    }
+
+    let mut cmd = Command::new(xray_exe);
+    cmd.arg("version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = match tokio::time::timeout(XRAY_VERSION_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) => {
+            warn!(error = %err, "Failed to run xray version");
+            return None;
+        }
+        Err(_) => {
+            warn!("Timed out waiting for xray version");
+            return None;
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if let Some(ver) = parse_xray_version(&stdout) {
+        return Some(ver);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    parse_xray_version(&stderr)
+}
+
+pub async fn should_use_flat_outbound_settings(xray_exe: &Path) -> bool {
+    match detect_xray_version(xray_exe).await {
+        Some(ver) => {
+            let flat = supports_flat_outbound_settings(ver);
+            info!(
+                major = ver.0,
+                minor = ver.1,
+                patch = ver.2,
+                flat_settings = flat,
+                "Detected Xray-core version"
+            );
+            flat
+        }
+        None => {
+            warn!("Could not detect Xray-core version; using flat outbound settings");
+            true
+        }
+    }
+}
+
+pub fn sanitize_diagnostic_detail(raw: &str) -> String {
+    sanitize_xray_stderr_line(raw).unwrap_or_else(|| "unknown error".to_string())
+}
+
+pub fn summarize_stderr_tail(tail: &[String]) -> Option<String> {
+    for line in tail.iter().rev() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("failed to start")
+            || lower.contains("failed to load")
+            || lower.contains("failed to build")
+            || lower.contains("failed to parse")
+            || lower.contains("address already in use")
+            || lower.contains("bind:")
+            || lower.contains("invalid config")
+            || lower.contains("panic")
+            || lower.contains("fatal")
+        {
+            return Some(line.clone());
+        }
+    }
+    classify_stderr_reason(tail).map(str::to_string)
+}
+
+fn spawn_output_reader<R>(reader: R, tail: Arc<StdMutex<VecDeque<String>>>) -> JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Some(clean) = sanitize_xray_stderr_line(&line) else {
+                continue;
+            };
+            if let Ok(mut guard) = tail.lock() {
+                if guard.len() >= MAX_STDERR_LINES {
+                    guard.pop_front();
+                }
+                guard.push_back(clean.clone());
+            }
+            let lower = clean.to_ascii_lowercase();
+            if lower.contains("failed to start")
+                || lower.contains("failed to load")
+                || lower.contains("failed to parse")
+                || lower.contains("address already in use")
+                || lower.contains("panic")
+                || lower.contains("fatal")
+            {
+                warn!(detail = %clean, "Xray reported an error");
+            }
+        }
+    })
+}
 
 pub struct XrayProcess {
     child: Child,
-    stderr_task: Option<JoinHandle<()>>,
+    output_tasks: Vec<JoinHandle<()>>,
     stderr_tail: Arc<StdMutex<VecDeque<String>>>,
     #[cfg(windows)]
     job: Option<WinJobGuard>,
@@ -38,7 +167,7 @@ impl XrayProcess {
             .arg("-c")
             .arg(config_path)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
@@ -56,45 +185,25 @@ impl XrayProcess {
 
         let stderr_tail: Arc<StdMutex<VecDeque<String>>> =
             Arc::new(StdMutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
-        let tail_clone = Arc::clone(&stderr_tail);
-
-        let stderr_task = child.stderr.take().map(|stderr| {
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    let Some(clean) = sanitize_xray_stderr_line(&line) else {
-                        continue;
-                    };
-                    if let Ok(mut guard) = tail_clone.lock() {
-                        if guard.len() >= MAX_STDERR_LINES {
-                            guard.pop_front();
-                        }
-                        guard.push_back(clean.clone());
-                    }
-                    let lower = clean.to_ascii_lowercase();
-                    if lower.contains("failed to start")
-                        || lower.contains("failed to parse")
-                        || lower.contains("address already in use")
-                        || lower.contains("panic")
-                        || lower.contains("fatal")
-                    {
-                        warn!(detail = %clean, "Xray reported an error on stderr");
-                    }
-                }
-            })
-        });
+        let mut output_tasks = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            output_tasks.push(spawn_output_reader(stdout, Arc::clone(&stderr_tail)));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            output_tasks.push(spawn_output_reader(stderr, Arc::clone(&stderr_tail)));
+        }
 
         for _ in 0..60 {
             if let Some(status) = child.try_wait()? {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                if let Some(t) = stderr_task {
-                    t.abort();
+                for task in output_tasks {
+                    task.abort();
                 }
                 let code = format_exit_code(status);
                 let tail = snapshot_stderr_tail(&stderr_tail);
                 persist_stderr_tail(config_path, &code, &tail).await;
-                if let Some(reason) = classify_stderr_reason(&tail) {
-                    return Err(anyhow!("xray exited prematurely (code {code}, {reason})"));
+                if let Some(detail) = summarize_stderr_tail(&tail) {
+                    return Err(anyhow!("xray exited prematurely (code {code}): {detail}"));
                 }
                 return Err(anyhow!("xray exited prematurely (code {code})"));
             }
@@ -105,7 +214,7 @@ impl XrayProcess {
                 info!(pid = pid.unwrap_or(0), ready_port, "xray pool ready");
                 return Ok(Self {
                     child,
-                    stderr_task,
+                    output_tasks,
                     stderr_tail,
                     #[cfg(windows)]
                     job,
@@ -116,11 +225,14 @@ impl XrayProcess {
 
         let _ = child.kill().await;
         let _ = child.wait().await;
-        if let Some(t) = stderr_task {
-            t.abort();
+        for task in output_tasks {
+            task.abort();
         }
         let tail = snapshot_stderr_tail(&stderr_tail);
         persist_stderr_tail(config_path, "startup-timeout", &tail).await;
+        if let Some(detail) = summarize_stderr_tail(&tail) {
+            anyhow::bail!("Timed out waiting for Xray on local port {ready_port}: {detail}");
+        }
         anyhow::bail!("Timed out waiting for Xray on local port {}", ready_port)
     }
 
@@ -139,7 +251,7 @@ impl XrayProcess {
             }
         }
         let _ = tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await;
-        if let Some(task) = self.stderr_task.take() {
+        for task in self.output_tasks.drain(..) {
             task.abort();
         }
         #[cfg(windows)]
@@ -304,7 +416,11 @@ fn classify_stderr_reason(tail: &[String]) -> Option<&'static str> {
         if lower.contains("address already in use") || lower.contains("bind:") {
             return Some("port in use");
         }
-        if lower.contains("failed to parse") || lower.contains("invalid config") {
+        if lower.contains("failed to parse")
+            || lower.contains("failed to load config")
+            || lower.contains("failed to build outbound")
+            || lower.contains("invalid config")
+        {
             return Some("config error");
         }
         if lower.contains("failed to start") {
@@ -401,7 +517,7 @@ async fn persist_stderr_tail(config_path: &Path, exit_code: &str, tail: &[String
 impl Drop for XrayProcess {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
-        if let Some(task) = self.stderr_task.take() {
+        for task in self.output_tasks.drain(..) {
             task.abort();
         }
     }
@@ -587,5 +703,40 @@ mod tests {
             classify_stderr_reason(&["ordinary warning".to_string()]),
             None
         );
+    }
+
+    #[test]
+    fn parses_xray_versions_and_detects_flat_settings_support() {
+        let v26 = parse_xray_version(
+            "Xray 26.12.22 (Xray, Penetrates Everything.) cb0b20e (go1.27.5 windows/amd64)",
+        );
+        assert_eq!(v26, Some((26, 12, 22)));
+        assert!(supports_flat_outbound_settings(v26.unwrap()));
+        assert!(supports_flat_outbound_settings((27, 0, 0)));
+
+        let v25 = parse_xray_version("Xray 25.3.6 (Xray, Penetrates Everything.)");
+        assert_eq!(v25, Some((25, 3, 6)));
+        assert!(!supports_flat_outbound_settings(v25.unwrap()));
+
+        let v1 = parse_xray_version("Xray 1.8.24 (Xray, Penetrates Everything.)");
+        assert_eq!(v1, Some((1, 8, 24)));
+        assert!(!supports_flat_outbound_settings(v1.unwrap()));
+
+        assert!(!supports_flat_outbound_settings((26, 12, 21)));
+        assert_eq!(parse_xray_version("not an xray banner"), None);
+    }
+
+    #[test]
+    fn summarizes_and_sanitizes_xray_startup_error() {
+        let raw = r#"Failed to start: main: failed to load config files: [C:\Users\Alice\xray-pool.json] > infra/conf: failed to build outbound handler for protocol vless"#;
+        let clean = sanitize_diagnostic_detail(raw);
+        assert!(!clean.contains("Alice"));
+        assert!(clean.contains("Failed to start"));
+
+        let tail = vec![
+            "Xray 26.12.22 (Xray, Penetrates Everything.)".to_string(),
+            clean.clone(),
+        ];
+        assert_eq!(summarize_stderr_tail(&tail), Some(clean));
     }
 }
